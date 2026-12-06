@@ -1,0 +1,382 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import {
+	commitStudyAttempt,
+	evaluateStudyAnswer,
+	generateStudyChallenge,
+	getDiagnosticsReport,
+	ingestBundleIntoStore,
+	resolveExtractorDir,
+	runPythonExtractor,
+	suggestCrossBookLinks,
+} from "../src/engine/index.ts";
+import { FakeLlmProvider } from "../src/llm/index.ts";
+import { TutorStore } from "../src/store/sqlite.ts";
+
+const execFileAsync = promisify(execFile);
+
+async function createSampleOstepPdf(pdfPath: string): Promise<void> {
+	const pyScript = `
+import pymupdf
+doc = pymupdf.open()
+pages = [
+    ("Limited Direct Execution", "The OS uses Limited Direct Execution (LDE). User mode restricts privileged instructions; trap instructions transfer control via the trap table into kernel mode."),
+    ("CPU Scheduling", "Scheduling algorithms such as FIFO, SJF, and MLFQ decide which ready process runs next on the CPU."),
+    ("Paging and TLB", "Paging maps virtual pages to physical frames. The TLB caches translations to speed up virtual address translation."),
+]
+for title, body in pages:
+    page = doc.new_page()
+    page.insert_text((72, 72), title, fontsize=18)
+    page.insert_text((72, 110), body, fontsize=11)
+doc.set_toc([[1, "Limited Direct Execution", 1], [1, "CPU Scheduling", 2], [1, "Paging and TLB", 3]])
+doc.save(${JSON.stringify(pdfPath)})
+doc.close()
+`;
+	await execFileAsync(process.env.UV_BIN || "uv", [
+		"run",
+		"--project",
+		resolveExtractorDir(),
+		"python",
+		"-c",
+		pyScript,
+	]);
+}
+
+test("End-to-end: Python PDF extract -> 2-pass LLM ingest -> roadmap -> study + rubric -> diagnostics", async () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-e2e-"));
+	const pdfPath = path.join(tmpDir, "ostep-virt.pdf");
+
+	try {
+		await createSampleOstepPdf(pdfPath);
+		const bundle = await runPythonExtractor(pdfPath, {
+			domainArea: "operating_systems",
+			title: "OSTEP Virtualization",
+			maxChars: 2000,
+		});
+		assert.equal(bundle.chunks.length, 3);
+
+		const fakeLlm = new FakeLlmProvider({
+			handler: (messages) => {
+				const userText = messages.map((m) => m.content).join("\n");
+				const chunkSection = userText.split("SOURCE CHUNK TEXT:")[1] ?? "";
+				if (chunkSection.includes("Limited Direct Execution")) {
+					return JSON.stringify({
+						topics: [
+							{
+								title: "Trap Table",
+								canonical_key: "trap-table",
+								summary: "Kernel-configured table mapping trap numbers to safe handler addresses.",
+								domains: ["operating_systems", "computer_architecture"],
+							},
+						],
+						relations: [
+							{
+								source_key: "trap-table",
+								target_key: "limited-direct-execution",
+								relation_type: "prerequisite_of",
+								confidence: 0.95,
+								rationale: "LDE relies on the trap table for safe user-to-kernel transitions.",
+							},
+						],
+					});
+				}
+				if (chunkSection.includes("CPU Scheduling")) {
+					return JSON.stringify({
+						topics: [
+							{
+								title: "MLFQ",
+								canonical_key: "mlfq",
+								summary: "Multi-Level Feedback Queue adjusts job priority dynamically.",
+							},
+						],
+						relations: [
+							{
+								source_key: "limited-direct-execution",
+								target_key: "mlfq",
+								relation_type: "prerequisite_of",
+								confidence: 0.9,
+							},
+						],
+					});
+				}
+				if (chunkSection.includes("Paging and TLB")) {
+					return JSON.stringify({
+						topics: [
+							{
+								title: "TLB",
+								canonical_key: "tlb",
+								summary: "Hardware cache for recent virtual-to-physical page translations.",
+								domains: ["computer_architecture"],
+							},
+						],
+						relations: [],
+					});
+				}
+				if (userText.includes("Target Topic:")) {
+					return JSON.stringify({
+						prompt: "Why must the kernel initialize the trap table at boot time rather than letting user programs supply jump targets?",
+						expected_points: [
+							"Prevent arbitrary kernel code execution",
+							"User programs cannot control privileged jump addresses",
+						],
+					});
+				}
+				if (userText.includes("Learner's Answer:")) {
+					return JSON.stringify({
+						ai_outcome: "partial",
+						ai_score: 0.45,
+						missing_concepts: ["Privilege escalation prevention"],
+						feedback: "You mentioned traps, but missed why user-supplied addresses break hardware isolation.",
+						reference_answer: "The kernel sets the trap table in privileged mode at boot so user apps can only enter vetted handlers.",
+					});
+				}
+				if (userText.includes("Book A")) {
+					return JSON.stringify({ links: [] });
+				}
+				return "{}";
+			},
+		});
+
+		const store = new TutorStore(":memory:");
+		try {
+			const report = await ingestBundleIntoStore(store, bundle, fakeLlm);
+			assert.equal(report.chunks_count, 3);
+			assert.equal(report.topics_created, 3);
+			assert.ok(report.relations_created >= 5);
+
+			const trapTopic = store.findTopicByCanonicalKey(bundle.document.id, "trap-table")!;
+			assert.ok(trapTopic);
+
+			// Roadmap should prioritize trap-table because it unlocks LDE -> MLFQ
+			const diagBefore = getDiagnosticsReport(store);
+			assert.equal(diagBefore.recommendations[0]!.topic.id, trapTopic.id);
+			assert.equal(diagBefore.bottlenecks[0]!.topic_id, trapTopic.id);
+
+			// Study session with overconfident self-rating (4=Easy) vs strict AI score (0.45)
+			const challenge = await generateStudyChallenge(store, fakeLlm, trapTopic.id, "self_explanation");
+			assert.match(challenge.prompt, /trap table/i);
+			assert.equal(challenge.context_refs[0]!.page_start, 1);
+
+			const evaluation = await evaluateStudyAnswer(
+				store,
+				fakeLlm,
+				challenge,
+				"Because traps go to the OS.",
+			);
+			assert.equal(evaluation.ai_outcome, "partial");
+			assert.equal(evaluation.ai_score, 0.45);
+
+			const { mastery } = commitStudyAttempt(store, {
+				topic_id: trapTopic.id,
+				mode_id: "self_explanation",
+				duration_ms: 12_000,
+				self_rating: 4,
+				ai_outcome: evaluation.ai_outcome,
+				ai_score: evaluation.ai_score,
+				ai_feedback: evaluation.feedback,
+				prompt_text: challenge.prompt,
+				user_response: "Because traps go to the OS.",
+				notes: "Forgot privilege boundary",
+			});
+
+			assert.ok((mastery.calibration_gap ?? 0) > 0.4);
+
+			const diagAfter = getDiagnosticsReport(store);
+			assert.equal(diagAfter.total_attempts, 1);
+			assert.equal(diagAfter.overconfident_topics.length, 1);
+			assert.equal(diagAfter.overconfident_topics[0]!.topic_id, trapTopic.id);
+
+			// Cross-book link suggestion test against a second minimal doc
+			await ingestBundleIntoStore(store, {
+				...bundle,
+				document: { ...bundle.document, id: "doc_csapp", title: "CSAPP", domain_area: "computer_architecture" },
+				chunks: [],
+			});
+			const linkRes = await suggestCrossBookLinks(store, fakeLlm, bundle.document.id, "doc_csapp");
+			assert.equal(linkRes.suggested_count, 0);
+		} finally {
+			store.close();
+		}
+	} finally {
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("Engine edge cases: cycle rejection, canonical merge, cross-book suggestions, interleaving, and slow_topics", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const docA = {
+			schema_version: 1,
+			document: {
+				id: "doc_a",
+				title: "Book A",
+				file_path: "/tmp/a.md",
+				checksum: "aaa",
+				domain_area: "operating_systems",
+				total_pages: 2,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{
+					id: "doc_a_c0000",
+					chunk_index: 0,
+					section_ref: "Sec 1",
+					heading_path: ["Sec 1"],
+					page_start: 1,
+					page_end: 1,
+					content: "Chunk one discusses Virtual Memory and Page Tables.",
+					char_count: 51,
+					token_estimate: 13,
+				},
+				{
+					id: "doc_a_c0001",
+					chunk_index: 1,
+					section_ref: "Sec 2",
+					heading_path: ["Sec 2"],
+					page_start: 2,
+					page_end: 2,
+					content: "Chunk two revisits Virtual Memory and proposes a cyclic prereq.",
+					char_count: 63,
+					token_estimate: 16,
+				},
+			],
+		};
+
+		let chunkCall = 0;
+		const llm = new FakeLlmProvider({
+			handler: (messages) => {
+				const joined = messages.map((m) => m.content).join("\n");
+				if (joined.includes("SOURCE CHUNK TEXT")) {
+					chunkCall++;
+					if (chunkCall === 1) {
+						return JSON.stringify({
+							topics: [
+								{ title: "Virtual Memory", canonical_key: "virtual-memory", summary: "Address space abstraction" },
+								{ title: "Page Tables", canonical_key: "page-tables", summary: "Per-process VPN->PFN map" },
+							],
+							relations: [
+								{ source_key: "virtual-memory", target_key: "page-tables", relation_type: "prerequisite_of" },
+							],
+						});
+					}
+					return JSON.stringify({
+						topics: [
+							// Duplicate canonical key merges into existing Virtual Memory topic
+							{ title: "Virtual Memory", canonical_key: "virtual-memory", summary: "Updated longer summary for virtual memory." },
+						],
+						relations: [
+							// Cyclic prerequisite_of (page-tables -> virtual-memory) must be rejected
+							{ source_key: "page-tables", target_key: "virtual-memory", relation_type: "prerequisite_of" },
+						],
+					});
+				}
+				if (joined.includes("Book A (")) {
+					const vm = store.findTopicByCanonicalKey("doc_a", "virtual-memory")!;
+					const pt = store.findTopicByCanonicalKey("doc_a", "page-tables")!;
+					const tlb = store.findTopicByCanonicalKey("doc_b", "tlb-cache")!;
+					return JSON.stringify({
+						links: [
+							{
+								source_topic_id: vm.id,
+								target_topic_id: tlb.id,
+								relation_type: "related_to",
+								confidence: 0.9,
+								rationale: "TLB accelerates virtual memory translation",
+							},
+							// Cyclic prerequisite link: tlb -> vm when vm -> pt; first test valid cross-book prereq then cycle
+							{
+								source_topic_id: pt.id,
+								target_topic_id: vm.id,
+								relation_type: "prerequisite_of",
+								confidence: 0.8,
+							},
+						],
+					});
+				}
+				if (joined.includes("Target Topic:")) {
+					if (joined.includes("EMPTY_PROMPT_TRIGGER")) {
+						return JSON.stringify({ prompt: "   " });
+					}
+					return JSON.stringify({
+						prompt: "Compare Virtual Memory with Page Tables and TLB Cache.",
+						expected_points: ["Address translation", "Hardware caching"],
+					});
+				}
+				return "{}";
+			},
+		});
+
+		const reportA = await ingestBundleIntoStore(store, docA, llm);
+		assert.equal(reportA.topics_created, 2);
+		assert.equal(reportA.topics_merged, 1);
+		assert.equal(reportA.cycles_rejected, 1);
+
+		const docB = {
+			schema_version: 1,
+			document: {
+				id: "doc_b",
+				title: "Book B",
+				file_path: "/tmp/b.md",
+				checksum: "bbb",
+				domain_area: "computer_architecture",
+				total_pages: 1,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [],
+		};
+		await ingestBundleIntoStore(store, docB, undefined, { useLlm: false });
+		const tlbTopic = store.upsertTopic({
+			title: "TLB Cache",
+			canonical_key: "tlb-cache",
+			summary: "Fast translation cache",
+			document_id: "doc_b",
+		});
+		store.addTopicDomain(tlbTopic.id, "computer_architecture");
+
+		const linkReport = await suggestCrossBookLinks(store, llm, "doc_a", "doc_b");
+		assert.equal(linkReport.suggested_count, 1);
+		assert.equal(linkReport.skipped_cycles, 1);
+
+		const pending = store.listRelations({ status: "suggested" });
+		assert.equal(pending.length, 1);
+		store.updateRelationStatus(pending[0]!.id, "approved");
+
+		const vmTopic = store.findTopicByCanonicalKey("doc_a", "virtual-memory")!;
+		// Record a slow attempt (>= 30s) so slow_topics and history context trigger
+		commitStudyAttempt(store, {
+			topic_id: vmTopic.id,
+			mode_id: "practical_transfer",
+			duration_ms: 42_000,
+			self_rating: 2,
+			ai_outcome: "partial",
+			ai_score: 0.5,
+			ai_feedback: "Slow lookup walk explanation",
+		});
+
+		const challenge = await generateStudyChallenge(store, llm, vmTopic.id, "interleaving");
+		assert.match(challenge.prompt, /Compare Virtual Memory/);
+		const lastLlmCallUserMsg = llm.calls[llm.calls.length - 1]!.messages[1]!.content;
+		assert.match(lastLlmCallUserMsg, /TLB Cache/);
+		assert.match(lastLlmCallUserMsg, /Slow lookup walk explanation/);
+
+		await assert.rejects(
+			() => generateStudyChallenge(store, llm, "top_nonexistent", "active_recall"),
+			/Topic not found/,
+		);
+
+		const diag = getDiagnosticsReport(store);
+		assert.equal(diag.slow_topics.length, 1);
+		assert.equal(diag.slow_topics[0]!.topic_id, vmTopic.id);
+	} finally {
+		store.close();
+	}
+});

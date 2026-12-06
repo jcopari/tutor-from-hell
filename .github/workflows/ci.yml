@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (Python Extractor + Node Engine + CLI Smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "extractor/pyproject.toml"
+
+      - name: Install Python extractor dependencies
+        run: uv sync --project extractor
+
+      - name: Run Python extractor tests
+        run: npm run test:extractor
+
+      - name: Run Node.js tests with coverage
+        run: npm run test:coverage
+
+      - name: CLI smoke check
+        run: |
+          TFH_DB_PATH=/tmp/tfh-ci-smoke.db node src/cli/index.ts --help
+          TFH_DB_PATH=/tmp/tfh-ci-smoke.db node src/cli/index.ts init
+          TFH_DB_PATH=/tmp/tfh-ci-smoke.db node src/cli/index.ts goals list --json
+          TFH_DB_PATH=/tmp/tfh-ci-smoke.db node src/cli/index.ts roadmap --json
+          TFH_DB_PATH=/tmp/tfh-ci-smoke.db node src/cli/index.ts stats --json
+          rm -f /tmp/tfh-ci-smoke.db /tmp/tfh-ci-smoke.db-wal /tmp/tfh-ci-smoke.db-shm

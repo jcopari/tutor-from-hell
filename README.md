@@ -1,0 +1,81 @@
+# tutor-from-hell (`tfh`)
+
+Decoupled Unix study and knowledge-graph engine combining a Python PDF/Markdown structural extractor, a SQLite knowledge graph and attempt ledger, scientific study modes with strict AI rubric evaluation, local Ollama (or OpenAI-compatible API) support, a LearnHarness bridge, and a stdio MCP server for Antigravity and Cursor.
+
+## Stack
+
+- **TypeScript + Node.js (>=24, native type stripping + `node:sqlite`)** — zero npm runtime dependencies.
+- **Python (`uv` + `pymupdf`)** — standalone `tfh-extract` pipeline emitting TOC- and page-anchored JSON chunks.
+- **SQLite (`TFH_DB_PATH`, default `.tfh/tutor.db`)** — append-only `attempts` log, typed `topic_relations` DAG, `career_goals`, and `chunks`.
+- **LLM Providers:** Local **Ollama** (`http://127.0.0.1:11434`) by default, or any **OpenAI-compatible endpoint** via `TFH_PROVIDER=openai-compat`, `TFH_API_BASE`, `TFH_API_KEY`, `TFH_MODEL`.
+
+## Setup
+
+```sh
+uv sync --project extractor
+npm run tfh -- init
+npm run tfh -- health
+```
+
+## OSTEP Quickstart
+
+```sh
+# 1. Ingest a PDF chapter (or full book) into SQLite using Ollama
+npm run tfh -- ingest ./ostep-cpu-mechanisms.pdf --domain operating_systems --title "OSTEP: LDE"
+
+# (Optional) Skeleton-only ingestion without LLM calls:
+npm run tfh -- ingest ./ostep-cpu-mechanisms.pdf --domain operating_systems --no-llm
+
+# 2. See what to study next (topological prerequisites + gap prioritization)
+npm run tfh -- roadmap
+
+# 3. Run an interactive study session (active_recall | self_explanation | interleaving | practical_transfer)
+npm run tfh -- study --mode self_explanation
+
+# 4. Inspect Career Skill Radar, bottlenecks, mode failure rates, and calibration alerts
+npm run tfh -- stats
+```
+
+## Inter-Book Linking & LearnHarness Bridge
+
+```sh
+# Suggest cross-book links (saved as 'suggested' until you approve)
+npm run tfh -- graph link <docA_id> <docB_id>
+npm run tfh -- graph review-links
+npm run tfh -- graph approve-link <relation_id>
+
+# Export study notes as Markdown for LearnHarness
+npm run tfh -- export-learnharness --out ./lh-export
+
+# Read-only import from LearnHarness data folder
+npm run tfh -- import-learnharness ~/.config/LearnHarness/data --domain operating_systems
+```
+
+## Antigravity / Cursor MCP Integration
+
+Register `tutor-from-hell` in your MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "tutor-from-hell": {
+      "command": "node",
+      "args": ["/home/jcopari-/Workspace/tutor-from-hell/src/mcp/server.ts"],
+      "env": {
+        "TFH_DB_PATH": "/home/jcopari-/Workspace/tutor-from-hell/.tfh/tutor.db"
+      }
+    }
+  }
+}
+```
+
+Exposed tools: `tfh_get_radar`, `tfh_get_roadmap`, `tfh_list_topics`, `tfh_get_topic_context`, `tfh_record_attempt`, `tfh_get_stats`.
+
+## Tests & CI
+
+```sh
+npm run test:all
+npm run test:coverage
+```
+
+GitHub Actions runs `.github/workflows/ci.yml` on every push and pull request targeting `main`. To block merges on failing tests, enable **Require status checks to pass before merging** in your GitHub repository Branch Protection Rules for `main` and require the `Test (Python Extractor + Node Engine + CLI Smoke)` check.

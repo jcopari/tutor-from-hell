@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { TutorStore } from "../src/store/sqlite.ts";
+
+test("MCP stdio server responds to initialize, ping, tools/list, all tool calls, and error paths", async () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-mcp-"));
+	const dbPath = path.join(tmpDir, "mcp-test.db");
+
+	const store = new TutorStore(dbPath);
+	const topic = store.upsertTopic({
+		id: "top_ostep_paging",
+		title: "Paging & Multi-level Page Tables",
+		summary: "Split linear page table into hierarchical tree to save memory.",
+	});
+	store.addTopicDomain(topic.id, "operating_systems", 1.0);
+	store.close();
+
+	const serverPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/mcp/server.ts");
+	const child = spawn(process.execPath, [serverPath], {
+		env: { ...process.env, TFH_DB_PATH: dbPath },
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+
+	const rl = createInterface({ input: child.stdout });
+	const pending = new Map<number | null, (msg: Record<string, unknown>) => void>();
+
+	rl.on("line", (line) => {
+		const trimmed = line.trim();
+		if (!trimmed) return;
+		const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+		const id = (parsed.id ?? null) as number | null;
+		if (pending.has(id)) {
+			const resolve = pending.get(id)!;
+			pending.delete(id);
+			resolve(parsed);
+		}
+	});
+
+	const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+		new Promise<Record<string, unknown>>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error(`RPC timeout for ${method}`)), 5000);
+			pending.set(id, (msg) => {
+				clearTimeout(timer);
+				resolve(msg);
+			});
+			child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+		});
+
+	const rawLine = (line: string) =>
+		new Promise<Record<string, unknown>>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error("RPC timeout for raw line")), 5000);
+			pending.set(null, (msg) => {
+				clearTimeout(timer);
+				resolve(msg);
+			});
+			child.stdin.write(line + "\n");
+		});
+
+	try {
+		const initRes = await rpc(1, "initialize", {
+			protocolVersion: "2024-11-05",
+			capabilities: {},
+			clientInfo: { name: "test-client", version: "1.0.0" },
+		});
+		assert.equal((initRes.result as { serverInfo: { name: string } }).serverInfo.name, "tutor-from-hell");
+
+		child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+
+		const pingRes = await rpc(2, "ping");
+		assert.deepEqual(pingRes.result, {});
+
+		const listRes = await rpc(3, "tools/list");
+		const tools = (listRes.result as { tools: Array<{ name: string }> }).tools;
+		assert.equal(tools.length, 6);
+
+		const radarRes = await rpc(4, "tools/call", { name: "tfh_get_radar", arguments: {} });
+		const radarParsed = JSON.parse(
+			(radarRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+		) as { radar: unknown[]; total_topics: number };
+		assert.ok(radarParsed.radar.length >= 6);
+		assert.equal(radarParsed.total_topics, 1);
+
+		const listTopicsRes = await rpc(5, "tools/call", {
+			name: "tfh_list_topics",
+			arguments: { domain_area: "operating_systems" },
+		});
+		const topicsList = JSON.parse(
+			(listTopicsRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+		) as Array<{ id: string }>;
+		assert.equal(topicsList.length, 1);
+		assert.equal(topicsList[0]!.id, "top_ostep_paging");
+
+		const ctxRes = await rpc(6, "tools/call", {
+			name: "tfh_get_topic_context",
+			arguments: { topic_id: "top_ostep_paging" },
+		});
+		const ctxParsed = JSON.parse(
+			(ctxRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+		) as { topic: { id: string }; domains: Array<{ domain_area: string }> };
+		assert.equal(ctxParsed.topic.id, "top_ostep_paging");
+		assert.equal(ctxParsed.domains[0]!.domain_area, "operating_systems");
+
+		const roadmapRes = await rpc(7, "tools/call", {
+			name: "tfh_get_roadmap",
+			arguments: { limit: 3 },
+		});
+		const roadmapParsed = JSON.parse(
+			(roadmapRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+		) as { recommendations: Array<{ topic: { id: string } }> };
+		assert.equal(roadmapParsed.recommendations[0]!.topic.id, "top_ostep_paging");
+
+		const recordRes = await rpc(8, "tools/call", {
+			name: "tfh_record_attempt",
+			arguments: {
+				topic_id: "top_ostep_paging",
+				mode_id: "practical_transfer",
+				duration_ms: 9500,
+				self_rating: 3,
+				ai_outcome: "success",
+				ai_score: 0.85,
+				notes: "Implemented 2-level page walk simulation",
+			},
+		});
+		const recordParsed = JSON.parse(
+			(recordRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+		) as { mastery: { attempt_count: number } };
+		assert.equal(recordParsed.mastery.attempt_count, 1);
+
+		const statsRes = await rpc(9, "tools/call", { name: "tfh_get_stats", arguments: {} });
+		const statsParsed = JSON.parse(
+			(statsRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+		) as { total_attempts: number };
+		assert.equal(statsParsed.total_attempts, 1);
+
+		// Error cases
+		const parseErr = await rawLine("{not json");
+		assert.equal((parseErr.error as { code: number }).code, -32700);
+
+		const methodErr = await rpc(10, "unknown/method");
+		assert.equal((methodErr.error as { code: number }).code, -32601);
+
+		const unknownToolRes = await rpc(11, "tools/call", { name: "tfh_does_not_exist", arguments: {} });
+		assert.equal((unknownToolRes.result as { isError: boolean }).isError, true);
+
+		const missingTopicRes = await rpc(12, "tools/call", {
+			name: "tfh_get_topic_context",
+			arguments: { topic_id: "top_missing" },
+		});
+		assert.equal((missingTopicRes.result as { isError: boolean }).isError, true);
+	} finally {
+		rl.close();
+		child.kill();
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});

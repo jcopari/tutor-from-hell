@@ -1,0 +1,380 @@
+import { execFile } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import {
+	canonicalizeKey,
+	type ExtractedDocumentBundle,
+	type RelationType,
+	type Topic,
+} from "../core/index.ts";
+import type { LlmProvider } from "../llm/index.ts";
+import type { TutorStore } from "../store/sqlite.ts";
+import {
+	buildChunkExtractionMessages,
+	buildCrossBookLinkMessages,
+	type ExtractionDigestItem,
+} from "./prompts.ts";
+
+const execFileAsync = promisify(execFile);
+
+const VALID_RELATION_TYPES = new Set<RelationType>([
+	"part_of",
+	"prerequisite_of",
+	"related_to",
+	"contrasts_with",
+	"deepens",
+]);
+
+function normalizeRelationType(raw: string): RelationType {
+	const cleaned = raw.trim().toLowerCase() as RelationType;
+	return VALID_RELATION_TYPES.has(cleaned) ? cleaned : "related_to";
+}
+
+export function resolveExtractorDir(): string {
+	const currentDir = path.dirname(fileURLToPath(import.meta.url));
+	return path.resolve(currentDir, "../../extractor");
+}
+
+export interface RunExtractorOptions {
+	domainArea: string;
+	title?: string;
+	maxChars?: number;
+	extractorDir?: string;
+}
+
+export async function runPythonExtractor(
+	filePath: string,
+	options: RunExtractorOptions,
+): Promise<ExtractedDocumentBundle> {
+	const extractorDir = options.extractorDir || resolveExtractorDir();
+	const absFile = path.resolve(filePath);
+	const args = [
+		"run",
+		"--project",
+		extractorDir,
+		"tfh-extract",
+		absFile,
+		"--domain",
+		options.domainArea,
+	];
+	if (options.title) {
+		args.push("--title", options.title);
+	}
+	if (options.maxChars) {
+		args.push("--max-chars", String(options.maxChars));
+	}
+
+	const uvBin = process.env.UV_BIN || "uv";
+	const { stdout } = await execFileAsync(uvBin, args, {
+		maxBuffer: 32 * 1024 * 1024,
+	});
+	const parsed = JSON.parse(stdout) as ExtractedDocumentBundle;
+	if (!parsed || parsed.schema_version !== 1 || !parsed.document || !Array.isArray(parsed.chunks)) {
+		throw new Error("Python extractor returned an invalid bundle schema.");
+	}
+	return parsed;
+}
+
+export interface IngestReport {
+	document_id: string;
+	title: string;
+	chunks_count: number;
+	skeleton_topics: number;
+	topics_created: number;
+	topics_merged: number;
+	relations_created: number;
+	cycles_rejected: number;
+	warnings: string[];
+}
+
+interface LlmExtractedTopic {
+	title: string;
+	canonical_key?: string;
+	summary?: string;
+	domains?: string[];
+}
+
+interface LlmExtractedRelation {
+	source_key: string;
+	target_key: string;
+	relation_type: string;
+	confidence?: number;
+	rationale?: string;
+}
+
+interface LlmChunkExtractionPayload {
+	topics?: LlmExtractedTopic[];
+	relations?: LlmExtractedRelation[];
+}
+
+export interface BuildGraphOptions {
+	useLlm?: boolean;
+	maxChunksForLlm?: number;
+}
+
+/**
+ * Two-pass document ingestion:
+ * Pass 1 builds a deterministic TOC/section skeleton from extracted chunks.
+ * Pass 2 optionally walks chunks serially with digest-aware LLM extraction.
+ */
+export async function ingestBundleIntoStore(
+	store: TutorStore,
+	bundle: ExtractedDocumentBundle,
+	llm?: LlmProvider,
+	options: BuildGraphOptions = {},
+): Promise<IngestReport> {
+	const doc = store.upsertDocumentBundle(bundle);
+	const chunks = store.getChunksByDocument(doc.id);
+
+	// Pass 1: Deterministic skeleton from document + section hierarchy.
+	const rootTopic = store.upsertTopic({
+		title: doc.title,
+		canonical_key: canonicalizeKey(doc.title),
+		summary: `Root knowledge map for ${doc.title} (${doc.domain_area}).`,
+		document_id: doc.id,
+		section_ref: doc.title,
+	});
+	store.addTopicDomain(rootTopic.id, doc.domain_area, 1.0);
+
+	const sectionTopicByRef = new Map<string, Topic>();
+	let skeletonCount = 1;
+	let relationsCreated = 0;
+	let cyclesRejected = 0;
+
+	for (const chunk of chunks) {
+		const ref = chunk.section_ref || doc.title;
+		let secTopic = sectionTopicByRef.get(ref);
+		if (!secTopic) {
+			const leafTitle =
+				chunk.heading_path.length > 0
+					? chunk.heading_path[chunk.heading_path.length - 1]!
+					: ref;
+			if (canonicalizeKey(leafTitle) === rootTopic.canonical_key) {
+				secTopic = rootTopic;
+			} else {
+				secTopic = store.upsertTopic({
+					title: leafTitle,
+					canonical_key: canonicalizeKey(leafTitle),
+					summary: `Section: ${ref} (pp. ${chunk.page_start}-${chunk.page_end}).`,
+					document_id: doc.id,
+					section_ref: ref,
+				});
+				store.addTopicDomain(secTopic.id, doc.domain_area, 1.0);
+				store.addRelation({
+					source_topic_id: secTopic.id,
+					target_topic_id: rootTopic.id,
+					relation_type: "part_of",
+					status: "approved",
+					confidence: 1.0,
+					evidence_chunk_id: chunk.id,
+					rationale: "Structural section hierarchy from document TOC.",
+				});
+				skeletonCount++;
+				relationsCreated++;
+			}
+			sectionTopicByRef.set(ref, secTopic);
+		}
+		store.linkTopicChunk(secTopic.id, chunk.id, 0.9);
+	}
+
+	let topicsCreated = 0;
+	let topicsMerged = 0;
+
+	if (options.useLlm !== false && llm) {
+		const digestMap = new Map<string, ExtractionDigestItem>();
+		for (const t of store.listTopics({ documentId: doc.id })) {
+			digestMap.set(t.canonical_key, {
+				id: t.id,
+				canonical_key: t.canonical_key,
+				title: t.title,
+			});
+		}
+
+		const chunkSlice =
+			options.maxChunksForLlm && options.maxChunksForLlm > 0
+				? chunks.slice(0, options.maxChunksForLlm)
+				: chunks;
+
+		for (const chunk of chunkSlice) {
+			const extracted = await llm.chatJson<LlmChunkExtractionPayload>(
+				buildChunkExtractionMessages({
+					documentTitle: doc.title,
+					domainArea: doc.domain_area,
+					chunk,
+					digest: [...digestMap.values()],
+				}),
+			);
+
+			const sectionTopic = sectionTopicByRef.get(chunk.section_ref || doc.title) ?? rootTopic;
+			const localKeyToId = new Map<string, string>();
+
+			for (const rawTopic of extracted.topics ?? []) {
+				if (!rawTopic.title || !rawTopic.title.trim()) continue;
+				const key = canonicalizeKey(rawTopic.canonical_key || rawTopic.title);
+				const existed = store.findTopicByCanonicalKey(doc.id, key);
+				const topic = store.upsertTopic({
+					title: rawTopic.title.trim(),
+					canonical_key: key,
+					summary: (rawTopic.summary || "").trim(),
+					document_id: doc.id,
+					section_ref: chunk.section_ref,
+				});
+
+				if (existed) {
+					topicsMerged++;
+				} else {
+					topicsCreated++;
+				}
+
+				digestMap.set(topic.canonical_key, {
+					id: topic.id,
+					canonical_key: topic.canonical_key,
+					title: topic.title,
+				});
+				localKeyToId.set(key, topic.id);
+
+				store.linkTopicChunk(topic.id, chunk.id, 1.0);
+				store.addTopicDomain(topic.id, doc.domain_area, 1.0);
+				for (const extraDomain of rawTopic.domains ?? []) {
+					const cleanDomain = extraDomain.trim().toLowerCase();
+					if (cleanDomain && cleanDomain !== doc.domain_area) {
+						store.addTopicDomain(topic.id, cleanDomain, 0.7);
+					}
+				}
+
+				if (topic.id !== sectionTopic.id) {
+					store.addRelation({
+						source_topic_id: topic.id,
+						target_topic_id: sectionTopic.id,
+						relation_type: "part_of",
+						status: "approved",
+						confidence: 1.0,
+						evidence_chunk_id: chunk.id,
+						rationale: `Extracted from ${chunk.section_ref}`,
+					});
+					relationsCreated++;
+				}
+			}
+
+			for (const rel of extracted.relations ?? []) {
+				const sourceKey = canonicalizeKey(rel.source_key);
+				const targetKey = canonicalizeKey(rel.target_key);
+				const sourceId =
+					localKeyToId.get(sourceKey) ??
+					digestMap.get(sourceKey)?.id ??
+					store.findTopicByCanonicalKey(doc.id, sourceKey)?.id;
+				const targetId =
+					localKeyToId.get(targetKey) ??
+					digestMap.get(targetKey)?.id ??
+					store.findTopicByCanonicalKey(doc.id, targetKey)?.id;
+
+				if (!sourceId || !targetId || sourceId === targetId) {
+					continue;
+				}
+				const relType = normalizeRelationType(rel.relation_type);
+				try {
+					store.addRelation({
+						source_topic_id: sourceId,
+						target_topic_id: targetId,
+						relation_type: relType,
+						status: "approved",
+						confidence: Math.max(0, Math.min(1, rel.confidence ?? 0.8)),
+						evidence_chunk_id: chunk.id,
+						rationale: rel.rationale ?? null,
+					});
+					relationsCreated++;
+				} catch (err) {
+					if (err instanceof Error && err.message.includes("Cycle rejected")) {
+						cyclesRejected++;
+					} else {
+						throw err;
+					}
+				}
+			}
+		}
+	}
+
+	return {
+		document_id: doc.id,
+		title: doc.title,
+		chunks_count: chunks.length,
+		skeleton_topics: skeletonCount,
+		topics_created: topicsCreated,
+		topics_merged: topicsMerged,
+		relations_created: relationsCreated,
+		cycles_rejected: cyclesRejected,
+		warnings: doc.warnings,
+	};
+}
+
+interface CrossBookLinksPayload {
+	links?: Array<{
+		source_topic_id: string;
+		target_topic_id: string;
+		relation_type: string;
+		confidence?: number;
+		rationale?: string;
+	}>;
+}
+
+/**
+ * Propose inter-book links between two ingested documents; persisted as `suggested` for human review.
+ */
+export async function suggestCrossBookLinks(
+	store: TutorStore,
+	llm: LlmProvider,
+	docAId: string,
+	docBId: string,
+): Promise<{ suggested_count: number; skipped_cycles: number }> {
+	const docA = store.getDocument(docAId);
+	const docB = store.getDocument(docBId);
+	if (!docA || !docB) {
+		throw new Error(`Document not found: ${!docA ? docAId : docBId}`);
+	}
+
+	const topicsA = store.listTopics({ documentId: docAId });
+	const topicsB = store.listTopics({ documentId: docBId });
+	const validIds = new Set([...topicsA, ...topicsB].map((t) => t.id));
+
+	const payload = await llm.chatJson<CrossBookLinksPayload>(
+		buildCrossBookLinkMessages({
+			docATitle: docA.title,
+			topicsA,
+			docBTitle: docB.title,
+			topicsB,
+		}),
+	);
+
+	let suggestedCount = 0;
+	let skippedCycles = 0;
+
+	for (const link of payload.links ?? []) {
+		if (!validIds.has(link.source_topic_id) || !validIds.has(link.target_topic_id)) {
+			continue;
+		}
+		if (link.source_topic_id === link.target_topic_id) {
+			continue;
+		}
+		const relType = normalizeRelationType(link.relation_type);
+		try {
+			store.addRelation({
+				source_topic_id: link.source_topic_id,
+				target_topic_id: link.target_topic_id,
+				relation_type: relType,
+				status: "suggested",
+				confidence: Math.max(0, Math.min(1, link.confidence ?? 0.75)),
+				rationale: link.rationale ?? null,
+			});
+			suggestedCount++;
+		} catch (err) {
+			if (err instanceof Error && err.message.includes("Cycle rejected")) {
+				skippedCycles++;
+			} else {
+				throw err;
+			}
+		}
+	}
+
+	return { suggested_count: suggestedCount, skipped_cycles: skippedCycles };
+}

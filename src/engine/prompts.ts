@@ -1,0 +1,180 @@
+import type { Attempt, Chunk, StudyModeId, Topic } from "../core/index.ts";
+import type { ChatMessage } from "../llm/index.ts";
+
+export interface ExtractionDigestItem {
+	id: string;
+	canonical_key: string;
+	title: string;
+}
+
+export function buildChunkExtractionMessages(params: {
+	documentTitle: string;
+	domainArea: string;
+	chunk: Chunk;
+	digest: ReadonlyArray<ExtractionDigestItem>;
+}): ChatMessage[] {
+	const digestLines =
+		params.digest.length > 0
+			? params.digest
+					.slice(-60)
+					.map((d) => `- ${d.canonical_key} (${d.title}) [id=${d.id}]`)
+					.join("\n")
+			: "(none yet)";
+
+	return [
+		{
+			role: "system",
+			content:
+				"You are a precision technical curriculum architect building a knowledge graph from a textbook chunk.\n" +
+				"Rules:\n" +
+				"1. Extract ONLY genuinely study-worthy technical concepts (mechanisms, invariants, algorithms, abstractions) — never trivial nouns or meta-commentary.\n" +
+				"2. Reuse an existing canonical_key from THE GRAPH SO FAR whenever a concept already exists, instead of inventing a synonym.\n" +
+				"3. Every topic and relation MUST be grounded in the provided chunk text.\n" +
+				"4. Use relation_type strictly from: prerequisite_of, part_of, related_to, contrasts_with, deepens.\n" +
+				"5. In prerequisite_of, source_key is a prerequisite of target_key (source must be understood before target).\n" +
+				"6. Return valid JSON ONLY matching:\n" +
+				'{\n  "topics": [{ "title": string, "canonical_key": string, "summary": string, "domains": string[] }],\n' +
+				'  "relations": [{ "source_key": string, "target_key": string, "relation_type": string, "confidence": number, "rationale": string }]\n}',
+		},
+		{
+			role: "user",
+			content:
+				`Document: ${params.documentTitle}\n` +
+				`Primary Domain: ${params.domainArea}\n` +
+				`Chunk ID: ${params.chunk.id}\n` +
+				`Section: ${params.chunk.section_ref} (pages ${params.chunk.page_start}-${params.chunk.page_end})\n\n` +
+				`THE GRAPH SO FAR:\n${digestLines}\n\n` +
+				`SOURCE CHUNK TEXT:\n"""\n${params.chunk.content}\n"""`,
+		},
+	];
+}
+
+export function buildCrossBookLinkMessages(params: {
+	docATitle: string;
+	topicsA: ReadonlyArray<Topic>;
+	docBTitle: string;
+	topicsB: ReadonlyArray<Topic>;
+}): ChatMessage[] {
+	const fmt = (topics: ReadonlyArray<Topic>) =>
+		topics.map((t) => `- id=${t.id} | key=${t.canonical_key} | title=${t.title} | summary=${t.summary}`).join("\n");
+
+	return [
+		{
+			role: "system",
+			content:
+				"You connect concepts across two technical books into a unified study graph.\n" +
+				"Propose only high-signal cross-book edges between Book A topics and Book B topics.\n" +
+				"Valid relation_type: related_to, contrasts_with, deepens, prerequisite_of.\n" +
+				"Return valid JSON ONLY matching:\n" +
+				'{\n  "links": [{ "source_topic_id": string, "target_topic_id": string, "relation_type": string, "confidence": number, "rationale": string }]\n}',
+		},
+		{
+			role: "user",
+			content:
+				`Book A (${params.docATitle}):\n${fmt(params.topicsA)}\n\n` +
+				`Book B (${params.docBTitle}):\n${fmt(params.topicsB)}`,
+		},
+	];
+}
+
+const MODE_INSTRUCTIONS: Record<StudyModeId, string> = {
+	active_recall:
+		"Mode: ACTIVE RECALL. Ask a crisp, focused question requiring the learner to retrieve core mechanisms, invariants, or definitions from memory without hints.",
+	self_explanation:
+		"Mode: SELF-EXPLANATION. Ask WHY the mechanism is designed this way, how it could be derived from first principles (Principle ii), or what breaks if a core assumption changes.",
+	interleaving:
+		"Mode: INTERLEAVING. Ask a comparative or integrative question requiring the learner to distinguish or connect this topic with one of the neighboring/prerequisite topics.",
+	practical_transfer:
+		"Mode: PRACTICAL TRANSFER. Present a concrete systems/debugging/code or architectural scenario where the learner must apply this concept to diagnose or design a solution.",
+};
+
+export function buildStudyChallengeMessages(params: {
+	topic: Topic;
+	modeId: StudyModeId;
+	chunks: ReadonlyArray<Chunk>;
+	neighbors: ReadonlyArray<{ title: string; relation_type: string; summary: string }>;
+	recentAttempts: ReadonlyArray<Attempt>;
+}): ChatMessage[] {
+	const chunkBlock =
+		params.chunks.length > 0
+			? params.chunks
+					.slice(0, 3)
+					.map((c) => `[${c.section_ref}, pp. ${c.page_start}-${c.page_end}]\n${c.content}`)
+					.join("\n\n---\n\n")
+			: "(No source chunks linked yet; rely on topic title and summary.)";
+
+	const neighborBlock =
+		params.neighbors.length > 0
+			? params.neighbors.map((n) => `- (${n.relation_type}) ${n.title}: ${n.summary}`).join("\n")
+			: "(none)";
+
+	const historyBlock =
+		params.recentAttempts.length > 0
+			? params.recentAttempts
+					.slice(-3)
+					.map(
+						(a) =>
+							`- [${a.mode_id}] self_rating=${a.self_rating}/4, ai_outcome=${a.ai_outcome ?? "n/a"}, feedback=${a.ai_feedback ?? a.notes ?? "none"}`,
+					)
+					.join("\n")
+			: "(no prior attempts)";
+
+	return [
+		{
+			role: "system",
+			content:
+				"You are a rigorous technical tutor grounded in primary textbook evidence.\n" +
+				`${MODE_INSTRUCTIONS[params.modeId]}\n` +
+				"Do NOT reveal the answer in the prompt. Target prior mistakes if any exist.\n" +
+				"Return valid JSON ONLY matching:\n" +
+				'{\n  "prompt": string,\n  "expected_points": string[]\n}',
+		},
+		{
+			role: "user",
+			content:
+				`Target Topic: ${params.topic.title}\n` +
+				`Summary: ${params.topic.summary || "(none)"}\n\n` +
+				`Related Graph Neighbors:\n${neighborBlock}\n\n` +
+				`Recent Learner History:\n${historyBlock}\n\n` +
+				`Source Textbook Evidence:\n${chunkBlock}`,
+		},
+	];
+}
+
+export function buildEvaluationMessages(params: {
+	topic: Topic;
+	modeId: StudyModeId;
+	prompt: string;
+	expectedPoints: ReadonlyArray<string>;
+	userResponse: string;
+	chunks: ReadonlyArray<Chunk>;
+}): ChatMessage[] {
+	const chunkBlock =
+		params.chunks.length > 0
+			? params.chunks
+					.slice(0, 3)
+					.map((c) => `[${c.section_ref}, pp. ${c.page_start}-${c.page_end}]\n${c.content}`)
+					.join("\n\n---\n\n")
+			: "(No source chunks linked.)";
+
+	return [
+		{
+			role: "system",
+			content:
+				"You are a strict technical evaluator. Grade the learner's response honestly against the textbook evidence and expected points.\n" +
+				"Never mark a vague, hand-wavy, or incorrect explanation as 'success' to be polite. A near-miss is 'partial'. Missing the core mechanism or stating something false is 'fail'.\n" +
+				"ai_score must be a number in [0.0, 1.0].\n" +
+				"Return valid JSON ONLY matching:\n" +
+				'{\n  "ai_outcome": "success" | "partial" | "fail",\n  "ai_score": number,\n  "missing_concepts": string[],\n  "feedback": string,\n  "reference_answer": string\n}',
+		},
+		{
+			role: "user",
+			content:
+				`Topic: ${params.topic.title} (mode: ${params.modeId})\n` +
+				`Question Asked:\n${params.prompt}\n\n` +
+				`Expected Key Points:\n${params.expectedPoints.map((p) => `- ${p}`).join("\n") || "- Core mechanism"}\n\n` +
+				`Learner's Answer:\n"""\n${params.userResponse}\n"""\n\n` +
+				`Textbook Reference:\n${chunkBlock}`,
+		},
+	];
+}

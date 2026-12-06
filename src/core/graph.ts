@@ -1,0 +1,182 @@
+import type { RelationStatus, RelationType } from "./types.ts";
+
+/**
+ * Normalize a topic title into a deterministic canonical key for deduplication.
+ */
+export function canonicalizeKey(title: string): string {
+	const stripped = title
+		.normalize("NFKD")
+		.replace(/[\u0300-\u036f]/g, "")
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+	return stripped || "topic";
+}
+
+export interface PrereqEdgeLike {
+	source_topic_id: string;
+	target_topic_id: string;
+	relation_type: RelationType;
+	status: RelationStatus;
+}
+
+/**
+ * Check whether adding a `prerequisite_of` edge (source -> target) introduces a cycle
+ * among non-rejected prerequisite edges.
+ * Semantics: `source_topic_id` is a prerequisite of `target_topic_id`.
+ */
+export function wouldCreatePrerequisiteCycle(
+	edges: ReadonlyArray<PrereqEdgeLike>,
+	sourceId: string,
+	targetId: string,
+): boolean {
+	if (sourceId === targetId) {
+		return true;
+	}
+
+	const adj = new Map<string, string[]>();
+	for (const edge of edges) {
+		if (edge.relation_type !== "prerequisite_of" || edge.status === "rejected") {
+			continue;
+		}
+		const list = adj.get(edge.source_topic_id);
+		if (list) {
+			list.push(edge.target_topic_id);
+		} else {
+			adj.set(edge.source_topic_id, [edge.target_topic_id]);
+		}
+	}
+
+	// Adding sourceId -> targetId creates a cycle iff sourceId is already reachable from targetId.
+	const visited = new Set<string>();
+	const stack = [targetId];
+	while (stack.length > 0) {
+		const current = stack.pop()!;
+		if (current === sourceId) {
+			return true;
+		}
+		if (visited.has(current)) {
+			continue;
+		}
+		visited.add(current);
+		const neighbors = adj.get(current);
+		if (neighbors) {
+			for (const next of neighbors) {
+				if (!visited.has(next)) {
+					stack.push(next);
+				}
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * Deterministic topological sort (Kahn's algorithm) over topicIds using prerequisite edges.
+ * If a pre-existing cycle exists in external data, remaining nodes are appended deterministically.
+ */
+export function topologicalSortTopics(
+	topicIds: ReadonlyArray<string>,
+	prereqEdges: ReadonlyArray<{ source_topic_id: string; target_topic_id: string }>,
+): string[] {
+	const idSet = new Set(topicIds);
+	const inDegree = new Map<string, number>();
+	const adj = new Map<string, string[]>();
+
+	for (const id of idSet) {
+		inDegree.set(id, 0);
+		adj.set(id, []);
+	}
+
+	const seenEdge = new Set<string>();
+	for (const edge of prereqEdges) {
+		if (!idSet.has(edge.source_topic_id) || !idSet.has(edge.target_topic_id)) {
+			continue;
+		}
+		if (edge.source_topic_id === edge.target_topic_id) {
+			continue;
+		}
+		const edgeKey = `${edge.source_topic_id}\u0000${edge.target_topic_id}`;
+		if (seenEdge.has(edgeKey)) {
+			continue;
+		}
+		seenEdge.add(edgeKey);
+		adj.get(edge.source_topic_id)!.push(edge.target_topic_id);
+		inDegree.set(edge.target_topic_id, (inDegree.get(edge.target_topic_id) ?? 0) + 1);
+	}
+
+	const ready: string[] = [];
+	for (const [id, deg] of inDegree) {
+		if (deg === 0) {
+			ready.push(id);
+		}
+	}
+	ready.sort();
+
+	const ordered: string[] = [];
+	while (ready.length > 0) {
+		const current = ready.shift()!;
+		ordered.push(current);
+		const neighbors = adj.get(current) ?? [];
+		for (const next of neighbors) {
+			const updated = (inDegree.get(next) ?? 0) - 1;
+			inDegree.set(next, updated);
+			if (updated === 0) {
+				ready.push(next);
+			}
+		}
+		ready.sort();
+	}
+
+	if (ordered.length < idSet.size) {
+		const placed = new Set(ordered);
+		const remaining = [...idSet].filter((id) => !placed.has(id)).sort();
+		ordered.push(...remaining);
+	}
+
+	return ordered;
+}
+
+/**
+ * Compute transitive downstream dependents for every prerequisite node.
+ */
+export function computeDownstreamDependents(
+	prereqEdges: ReadonlyArray<{ source_topic_id: string; target_topic_id: string }>,
+): Map<string, Set<string>> {
+	const adj = new Map<string, string[]>();
+	const allSources = new Set<string>();
+
+	for (const edge of prereqEdges) {
+		if (edge.source_topic_id === edge.target_topic_id) {
+			continue;
+		}
+		allSources.add(edge.source_topic_id);
+		const list = adj.get(edge.source_topic_id);
+		if (list) {
+			list.push(edge.target_topic_id);
+		} else {
+			adj.set(edge.source_topic_id, [edge.target_topic_id]);
+		}
+	}
+
+	const result = new Map<string, Set<string>>();
+	for (const root of allSources) {
+		const reachable = new Set<string>();
+		const stack = [...(adj.get(root) ?? [])];
+		while (stack.length > 0) {
+			const node = stack.pop()!;
+			if (node === root || reachable.has(node)) {
+				continue;
+			}
+			reachable.add(node);
+			for (const next of adj.get(node) ?? []) {
+				if (!reachable.has(next)) {
+					stack.push(next);
+				}
+			}
+		}
+		result.set(root, reachable);
+	}
+
+	return result;
+}

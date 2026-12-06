@@ -1,0 +1,212 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { TutorStore } from "../src/store/sqlite.ts";
+
+const execFileAsync = promisify(execFile);
+const CLI_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/cli/index.ts");
+
+async function runCli(
+	args: string[],
+	dbPath: string,
+): Promise<{ stdout: string; stderr: string; code: number }> {
+	try {
+		const { stdout, stderr } = await execFileAsync(process.execPath, [CLI_PATH, ...args], {
+			env: { ...process.env, TFH_DB_PATH: dbPath },
+		});
+		return { stdout, stderr, code: 0 };
+	} catch (err) {
+		const e = err as { stdout?: string; stderr?: string; code?: number };
+		return {
+			stdout: e.stdout ?? "",
+			stderr: e.stderr ?? "",
+			code: typeof e.code === "number" ? e.code : 1,
+		};
+	}
+}
+
+test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject, roadmap, stats, bridge, and error cases", async () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-cli-"));
+	const dbPath = path.join(tmpDir, "cli-test.db");
+	const mdPath = path.join(tmpDir, "ostep-lde.md");
+	const exportDir = path.join(tmpDir, "lh-export");
+	const lhDataDir = path.join(tmpDir, "lh-data");
+
+	writeFileSync(
+		mdPath,
+		"# OSTEP Virtualization\n\n" +
+			"## Limited Direct Execution\n\n" +
+			"The OS runs programs directly on the CPU in user mode and uses traps to enter kernel mode.\n\n" +
+			"## Context Switch\n\n" +
+			"The kernel saves registers of the current process and restores registers of the next process.\n",
+		"utf-8",
+	);
+
+	try {
+		// --help & init
+		const helpRes = await runCli(["--help"], dbPath);
+		assert.equal(helpRes.code, 0);
+		assert.match(helpRes.stdout, /Usage:/);
+
+		const initRes = await runCli(["init"], dbPath);
+		assert.equal(initRes.code, 0);
+		assert.match(initRes.stdout, /Seeded 4 study modes and 6 career goals/);
+
+		// goals list & set
+		const goalsListRes = await runCli(["goals", "list", "--json"], dbPath);
+		assert.equal(goalsListRes.code, 0);
+		const defaultGoals = JSON.parse(goalsListRes.stdout) as Array<{ domain_area: string }>;
+		assert.equal(defaultGoals.length, 6);
+
+		const goalsSetRes = await runCli(
+			["goals", "set", "distributed_systems", "0.9", "1.0", "Distributed Systems"],
+			dbPath,
+		);
+		assert.equal(goalsSetRes.code, 0);
+		const updatedGoals = JSON.parse((await runCli(["goals", "list", "--json"], dbPath)).stdout) as Array<{
+			domain_area: string;
+			target_level: number;
+		}>;
+		assert.ok(updatedGoals.some((g) => g.domain_area === "distributed_systems" && g.target_level === 0.9));
+
+		// ingest --no-llm --json
+		const ingestRes = await runCli(
+			["ingest", mdPath, "--domain", "operating_systems", "--no-llm", "--json"],
+			dbPath,
+		);
+		assert.equal(ingestRes.code, 0, ingestRes.stderr);
+		const ingestJson = JSON.parse(ingestRes.stdout) as {
+			document_id: string;
+			chunks_count: number;
+			skeleton_topics: number;
+		};
+		assert.ok(ingestJson.document_id.startsWith("doc_"));
+		assert.equal(ingestJson.chunks_count, 2);
+		assert.equal(ingestJson.skeleton_topics, 3);
+
+		// graph show (--json and text)
+		const graphJsonRes = await runCli(["graph", "show", "--doc", ingestJson.document_id, "--json"], dbPath);
+		assert.equal(graphJsonRes.code, 0);
+		const graphData = JSON.parse(graphJsonRes.stdout) as {
+			topics: Array<{ id: string; title: string }>;
+			relations: Array<{ id: string }>;
+		};
+		assert.equal(graphData.topics.length, 3);
+		assert.equal(graphData.relations.length, 2);
+
+		const graphTextRes = await runCli(["graph", "show"], dbPath);
+		assert.equal(graphTextRes.code, 0);
+		assert.match(graphTextRes.stdout, /Limited Direct Execution/);
+
+		// Seed two suggested links and exercise review-links / approve-link / reject-link
+		const ldeTopic = graphData.topics.find((t) => t.title === "Limited Direct Execution")!;
+		const ctxTopic = graphData.topics.find((t) => t.title === "Context Switch")!;
+		const store = new TutorStore(dbPath);
+		let sug1Id = "";
+		let sug2Id = "";
+		try {
+			const sug1 = store.addRelation({
+				source_topic_id: ldeTopic.id,
+				target_topic_id: ctxTopic.id,
+				relation_type: "prerequisite_of",
+				status: "suggested",
+				rationale: "LDE precedes context switching",
+			});
+			const sug2 = store.addRelation({
+				source_topic_id: ldeTopic.id,
+				target_topic_id: ctxTopic.id,
+				relation_type: "contrasts_with",
+				status: "suggested",
+			});
+			sug1Id = sug1.id;
+			sug2Id = sug2.id;
+			store.recordAttempt({
+				topic_id: ldeTopic.id,
+				mode_id: "active_recall",
+				duration_ms: 14_000,
+				self_rating: 3,
+				ai_outcome: "success",
+				ai_score: 0.85,
+			});
+		} finally {
+			store.close();
+		}
+
+		const reviewRes = await runCli(["graph", "review-links", "--json"], dbPath);
+		assert.equal(reviewRes.code, 0);
+		const pending = JSON.parse(reviewRes.stdout) as Array<{ id: string }>;
+		assert.equal(pending.length, 2);
+
+		const approveRes = await runCli(["graph", "approve-link", sug1Id], dbPath);
+		assert.equal(approveRes.code, 0);
+		assert.match(approveRes.stdout, /-> approved/);
+
+		const rejectRes = await runCli(["graph", "reject-link", sug2Id], dbPath);
+		assert.equal(rejectRes.code, 0);
+		assert.match(rejectRes.stdout, /-> rejected/);
+
+		// roadmap (--json and text)
+		const roadmapJsonRes = await runCli(["roadmap", "--domain", "operating_systems", "--limit", "3", "--json"], dbPath);
+		assert.equal(roadmapJsonRes.code, 0);
+		const roadmapData = JSON.parse(roadmapJsonRes.stdout) as { recommendations: Array<{ topic: { id: string } }> };
+		assert.ok(roadmapData.recommendations.length >= 1);
+
+		const roadmapTextRes = await runCli(["roadmap"], dbPath);
+		assert.equal(roadmapTextRes.code, 0);
+		assert.match(roadmapTextRes.stdout, /Recommended study path/);
+
+		// stats (global + --topic, json + text)
+		const statsJsonRes = await runCli(["stats", "--json"], dbPath);
+		assert.equal(statsJsonRes.code, 0);
+		const statsData = JSON.parse(statsJsonRes.stdout) as { total_attempts: number };
+		assert.equal(statsData.total_attempts, 1);
+
+		const statsTextRes = await runCli(["stats"], dbPath);
+		assert.equal(statsTextRes.code, 0);
+		assert.match(statsTextRes.stdout, /Career Skill Radar/);
+
+		const topicStatsJson = await runCli(["stats", "--topic", ldeTopic.id, "--json"], dbPath);
+		assert.equal(topicStatsJson.code, 0);
+		const topicStatsText = await runCli(["stats", "--topic", ldeTopic.id], dbPath);
+		assert.equal(topicStatsText.code, 0);
+		assert.match(topicStatsText.stdout, /Limited Direct Execution/);
+
+		// export-learnharness & import-learnharness
+		const expRes = await runCli(["export-learnharness", "--out", exportDir, "--json"], dbPath);
+		assert.equal(expRes.code, 0);
+		const expJson = JSON.parse(expRes.stdout) as { files: string[]; topics_exported: number };
+		assert.equal(expJson.topics_exported, 3);
+
+		mkdirSync(path.join(lhDataDir, "graph"), { recursive: true });
+		writeFileSync(
+			path.join(lhDataDir, "graph", "nodes.jsonl"),
+			JSON.stringify({ id: "n_cli1", name: "Page Fault", statement: "Hardware exception on missing PTE." }) + "\n",
+			"utf-8",
+		);
+		const impRes = await runCli(["import-learnharness", lhDataDir, "--domain", "operating_systems", "--json"], dbPath);
+		assert.equal(impRes.code, 0);
+		const impJson = JSON.parse(impRes.stdout) as { nodes_imported: number };
+		assert.equal(impJson.nodes_imported, 1);
+
+		// CLI error handling
+		for (const badArgs of [
+			["bogus-cmd"],
+			["ingest", mdPath],
+			["study", "--mode", "invalid_mode"],
+			["graph", "unknown-sub"],
+			["goals", "unknown-sub"],
+			["stats", "--topic", "nonexistent_id"],
+		]) {
+			const badRes = await runCli(badArgs, dbPath);
+			assert.notEqual(badRes.code, 0, `Expected non-zero exit for ${badArgs.join(" ")}`);
+			assert.match(badRes.stderr, /Error:/);
+		}
+	} finally {
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});

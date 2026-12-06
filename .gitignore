@@ -1,0 +1,10 @@
+.tfh/
+*.db
+*.db-wal
+*.db-shm
+node_modules/
+extractor/.venv/
+extractor/__pycache__/
+**/__pycache__/
+*.pyc
+.env

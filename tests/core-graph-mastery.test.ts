@@ -1,0 +1,260 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+	canonicalizeKey,
+	computeSkillRadar,
+	computeTopicMastery,
+	DEFAULT_CAREER_GOALS,
+	recommendNextTopics,
+	topologicalSortTopics,
+	wouldCreatePrerequisiteCycle,
+	type Attempt,
+	type Topic,
+	type TopicDomain,
+	type TopicRelation,
+} from "../src/core/index.ts";
+
+test("canonicalizeKey normalizes accents, punctuation, and whitespace", () => {
+	assert.equal(canonicalizeKey("Paginação & Memória Virtual!"), "paginacao-memoria-virtual");
+	assert.equal(canonicalizeKey("  Limited Direct Execution (LDE) "), "limited-direct-execution-lde");
+});
+
+test("wouldCreatePrerequisiteCycle prevents cycles and ignores rejected edges", () => {
+	const edges = [
+		{
+			source_topic_id: "a",
+			target_topic_id: "b",
+			relation_type: "prerequisite_of" as const,
+			status: "approved" as const,
+		},
+		{
+			source_topic_id: "b",
+			target_topic_id: "c",
+			relation_type: "prerequisite_of" as const,
+			status: "approved" as const,
+		},
+		{
+			source_topic_id: "c",
+			target_topic_id: "a",
+			relation_type: "prerequisite_of" as const,
+			status: "rejected" as const,
+		},
+	];
+
+	assert.equal(wouldCreatePrerequisiteCycle(edges, "a", "a"), true);
+	assert.equal(wouldCreatePrerequisiteCycle(edges, "c", "a"), true);
+	assert.equal(wouldCreatePrerequisiteCycle(edges, "b", "a"), true);
+	assert.equal(wouldCreatePrerequisiteCycle(edges, "a", "d"), false);
+	assert.equal(wouldCreatePrerequisiteCycle(edges, "c", "d"), false);
+});
+
+test("topologicalSortTopics orders prerequisites before dependents", () => {
+	const order = topologicalSortTopics(
+		["paging", "lde", "scheduling"],
+		[
+			{ source_topic_id: "lde", target_topic_id: "scheduling" },
+			{ source_topic_id: "scheduling", target_topic_id: "paging" },
+		],
+	);
+	assert.deepEqual(order, ["lde", "scheduling", "paging"]);
+});
+
+test("computeTopicMastery calculates 3 dimensions, single-mode cap, trend, and calibration gap", () => {
+	const now = new Date("2026-12-06T12:00:00Z");
+
+	// Single-mode practice caps overall_score at 0.72
+	const singleMode: Attempt[] = [
+		{
+			id: "a1",
+			topic_id: "t1",
+			mode_id: "active_recall",
+			timestamp: "2026-12-05T10:00:00Z",
+			duration_ms: 20_000,
+			self_rating: 4,
+			ai_outcome: "success",
+			ai_score: 0.95,
+			ai_feedback: null,
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+	];
+	const m1 = computeTopicMastery("t1", singleMode, now);
+	assert.ok(m1.overall_score <= 0.72);
+	assert.equal(m1.derived_status, "in_progress");
+
+	// Multi-day + multi-mode consolidated mastery
+	const consolidated: Attempt[] = [
+		{
+			id: "c1",
+			topic_id: "t2",
+			mode_id: "self_explanation",
+			timestamp: "2026-12-01T10:00:00Z",
+			duration_ms: 40_000,
+			self_rating: 3,
+			ai_outcome: "success",
+			ai_score: 0.85,
+			ai_feedback: null,
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+		{
+			id: "c2",
+			topic_id: "t2",
+			mode_id: "practical_transfer",
+			timestamp: "2026-12-04T10:00:00Z",
+			duration_ms: 25_000,
+			self_rating: 4,
+			ai_outcome: "success",
+			ai_score: 0.9,
+			ai_feedback: null,
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+		{
+			id: "c3",
+			topic_id: "t2",
+			mode_id: "interleaving",
+			timestamp: "2026-12-06T11:00:00Z",
+			duration_ms: 20_000,
+			self_rating: 4,
+			ai_outcome: "success",
+			ai_score: 0.95,
+			ai_feedback: null,
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+	];
+	const m2 = computeTopicMastery("t2", consolidated, now);
+	assert.ok(m2.overall_score >= 0.75);
+	assert.equal(m2.derived_status, "consolidated");
+	assert.ok((m2.duration_trend_pct ?? 0) < 0);
+
+	// Overconfident calibration gap: user rates 4 (1.0) while AI scores 0.2
+	const overconfident: Attempt[] = [
+		{
+			id: "o1",
+			topic_id: "t3",
+			mode_id: "active_recall",
+			timestamp: "2026-12-06T11:00:00Z",
+			duration_ms: 15_000,
+			self_rating: 4,
+			ai_outcome: "fail",
+			ai_score: 0.2,
+			ai_feedback: "Missed trap table",
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+	];
+	const m3 = computeTopicMastery("t3", overconfident, now);
+	assert.ok((m3.calibration_gap ?? 0) > 0.7);
+});
+
+test("computeSkillRadar and recommendNextTopics prioritize unlocked prerequisites and bottlenecks", () => {
+	const topics: Topic[] = [
+		{
+			id: "lde",
+			title: "Limited Direct Execution",
+			canonical_key: "limited-direct-execution",
+			summary: "",
+			document_id: "d1",
+			section_ref: null,
+			status: "not_started",
+			created_at: "2026-12-01T00:00:00Z",
+		},
+		{
+			id: "paging",
+			title: "Paging",
+			canonical_key: "paging",
+			summary: "",
+			document_id: "d1",
+			section_ref: null,
+			status: "not_started",
+			created_at: "2026-12-01T00:00:00Z",
+		},
+	];
+	const domains: TopicDomain[] = [
+		{ topic_id: "lde", domain_area: "operating_systems", weight: 1 },
+		{ topic_id: "paging", domain_area: "operating_systems", weight: 1 },
+	];
+	const relations: TopicRelation[] = [
+		{
+			id: "r1",
+			source_topic_id: "lde",
+			target_topic_id: "paging",
+			relation_type: "prerequisite_of",
+			status: "approved",
+			confidence: 1,
+			evidence_chunk_id: null,
+			rationale: null,
+			created_at: "2026-12-01T00:00:00Z",
+		},
+	];
+	const mastery = new Map([
+		["lde", computeTopicMastery("lde", [])],
+		["paging", computeTopicMastery("paging", [])],
+	]);
+
+	const radar = computeSkillRadar(DEFAULT_CAREER_GOALS, topics, domains, mastery);
+	const osEntry = radar.find((r) => r.domain_area === "operating_systems")!;
+	assert.equal(osEntry.topic_count, 2);
+	assert.equal(osEntry.current_score, 0);
+
+	const { recommendations, bottlenecks } = recommendNextTopics({
+		topics,
+		topicDomains: domains,
+		relations,
+		masteryByTopic: mastery,
+		radar,
+	});
+	assert.equal(recommendations[0]!.topic.id, "lde");
+	assert.equal(recommendations[0]!.unlocked, true);
+	assert.equal(recommendations[1]!.topic.id, "paging");
+	assert.equal(recommendations[1]!.unlocked, false);
+	assert.equal(bottlenecks.length, 1);
+	assert.equal(bottlenecks[0]!.topic_id, "lde");
+
+	const netEntry = radar.find((r) => r.domain_area === "networking")!;
+	assert.equal(netEntry.topic_count, 0);
+	assert.equal(netEntry.gap, netEntry.target_level);
+});
+
+test("core edge cases: cyclic fallback in topologicalSortTopics and uncalibrated attempts", () => {
+	const cyclicOrder = topologicalSortTopics(
+		["b", "a"],
+		[
+			{ source_topic_id: "a", target_topic_id: "b" },
+			{ source_topic_id: "b", target_topic_id: "a" },
+		],
+	);
+	assert.deepEqual(cyclicOrder.sort(), ["a", "b"]);
+
+	const empty = computeTopicMastery("none", []);
+	assert.equal(empty.derived_status, "not_started");
+	assert.equal(empty.avg_duration_ms, null);
+	assert.equal(empty.calibration_gap, null);
+
+	// Fallback to normalized self_rating when ai_score is null
+	const selfOnly = computeTopicMastery("t_self", [
+		{
+			id: "s1",
+			topic_id: "t_self",
+			mode_id: "active_recall",
+			timestamp: "2026-12-06T10:00:00Z",
+			duration_ms: 5000,
+			self_rating: 4,
+			ai_outcome: null,
+			ai_score: null,
+			ai_feedback: null,
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+	]);
+	assert.equal(selfOnly.comprehension_score, 1);
+	assert.equal(selfOnly.calibration_gap, null);
+});

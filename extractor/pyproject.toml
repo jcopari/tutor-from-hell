@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tfh-extractor"
+version = "0.1.0"
+description = "Structural PDF and Markdown chunker for tutor-from-hell"
+requires-python = ">=3.11"
+dependencies = [
+    "pymupdf>=1.24.0",
+]
+
+[project.scripts]
+tfh-extract = "tfh_extractor.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tfh_extractor"]
