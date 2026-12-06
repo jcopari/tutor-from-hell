@@ -8,6 +8,8 @@ import {
 } from "../core/index.ts";
 import { getDiagnosticsReport } from "../engine/index.ts";
 import type { TutorStore } from "../store/sqlite.ts";
+import { computeGraphLayout, computeRadarGeometry } from "./layout.ts";
+import { renderDashboardHtml } from "./ui.ts";
 
 export interface ApiResponse {
 	status: number;
@@ -44,16 +46,14 @@ export function handleApiRequest(
 	const upperMethod = method.toUpperCase();
 
 	if (upperMethod === "GET" && pathname === "/") {
-		return htmlResponse(
-			200,
-			"<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>tutor-from-hell</title></head><body><h1>tutor-from-hell API ready</h1></body></html>",
-		);
+		return htmlResponse(200, renderDashboardHtml());
 	}
 
 	if (upperMethod === "GET" && pathname === "/api/overview") {
 		const diag = getDiagnosticsReport(store);
 		return jsonResponse(200, {
 			...diag,
+			radar_geometry: computeRadarGeometry(diag.radar),
 			documents: store.listDocuments(),
 		});
 	}
@@ -99,8 +99,13 @@ export function handleApiRequest(
 		const edges = allRelations.filter(
 			(r) => topicIdSet.has(r.source_topic_id) && topicIdSet.has(r.target_topic_id),
 		);
+		const positions = computeGraphLayout(nodes, edges);
+		const positionedNodes = nodes.map((node) => {
+			const pos = positions.get(node.id) ?? { x: 0, y: 0 };
+			return { ...node, x: pos.x, y: pos.y };
+		});
 
-		return jsonResponse(200, { documents, nodes, edges });
+		return jsonResponse(200, { documents, nodes: positionedNodes, edges });
 	}
 
 	if (upperMethod === "GET" && pathname.startsWith("/api/topics/")) {
