@@ -28,7 +28,8 @@ export function buildChunkExtractionMessages(params: {
 				"You are a precision technical curriculum architect building a knowledge graph from a textbook chunk.\n" +
 				"Rules:\n" +
 				"1. Extract ONLY genuinely study-worthy technical concepts (mechanisms, invariants, algorithms, abstractions) — never trivial nouns or meta-commentary.\n" +
-				"2. Reuse an existing canonical_key from THE GRAPH SO FAR whenever a concept already exists, instead of inventing a synonym.\n" +
+				"2. title MUST be human-readable Title Case (e.g. 'Limited Direct Execution', never snake_case like 'limited_direct_execution').\n" +
+				"3. Reuse an existing canonical_key from THE GRAPH SO FAR whenever a concept already exists, instead of inventing a synonym.\n" +
 				"3. Every topic and relation MUST be grounded in the provided chunk text.\n" +
 				"4. Use relation_type strictly from: prerequisite_of, part_of, related_to, contrasts_with, deepens.\n" +
 				"5. In prerequisite_of, source_key is a prerequisite of target_key (source must be understood before target).\n" +

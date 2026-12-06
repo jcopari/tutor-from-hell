@@ -74,9 +74,9 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		}>;
 		assert.ok(updatedGoals.some((g) => g.domain_area === "distributed_systems" && g.target_level === 0.9));
 
-		// ingest --no-llm --json
+		// ingest --no-llm --skip-front-matter --json
 		const ingestRes = await runCli(
-			["ingest", mdPath, "--domain", "operating_systems", "--no-llm", "--json"],
+			["ingest", mdPath, "--domain", "operating_systems", "--no-llm", "--skip-front-matter", "--json"],
 			dbPath,
 		);
 		assert.equal(ingestRes.code, 0, ingestRes.stderr);
@@ -84,10 +84,12 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 			document_id: string;
 			chunks_count: number;
 			skeleton_topics: number;
+			chunks_skipped_front_matter: number;
 		};
 		assert.ok(ingestJson.document_id.startsWith("doc_"));
 		assert.equal(ingestJson.chunks_count, 2);
 		assert.equal(ingestJson.skeleton_topics, 3);
+		assert.equal(ingestJson.chunks_skipped_front_matter, 0);
 
 		// graph show (--json and text)
 		const graphJsonRes = await runCli(["graph", "show", "--doc", ingestJson.document_id, "--json"], dbPath);

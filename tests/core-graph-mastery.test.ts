@@ -5,6 +5,8 @@ import {
 	computeSkillRadar,
 	computeTopicMastery,
 	DEFAULT_CAREER_GOALS,
+	isFrontMatterSection,
+	normalizeTopicTitle,
 	recommendNextTopics,
 	topologicalSortTopics,
 	wouldCreatePrerequisiteCycle,
@@ -17,6 +19,22 @@ import {
 test("canonicalizeKey normalizes accents, punctuation, and whitespace", () => {
 	assert.equal(canonicalizeKey("Paginação & Memória Virtual!"), "paginacao-memoria-virtual");
 	assert.equal(canonicalizeKey("  Limited Direct Execution (LDE) "), "limited-direct-execution-lde");
+});
+
+test("normalizeTopicTitle converts snake_case LLM titles to readable Title Case while preserving normal titles", () => {
+	assert.equal(normalizeTopicTitle("abstraction_in_os_design"), "Abstraction in OS Design");
+	assert.equal(normalizeTopicTitle("process_isolation"), "Process Isolation");
+	assert.equal(normalizeTopicTitle("tlb_and_cpu_cache"), "TLB and CPU Cache");
+	assert.equal(normalizeTopicTitle("Limited Direct Execution"), "Limited Direct Execution");
+	assert.equal(normalizeTopicTitle("copy-on-write"), "copy-on-write");
+});
+
+test("isFrontMatterSection identifies Contents, Preface, and Index sections", () => {
+	assert.equal(isFrontMatterSection("Contents"), true);
+	assert.equal(isFrontMatterSection("Book > Table of Contents"), true);
+	assert.equal(isFrontMatterSection("Preface"), true);
+	assert.equal(isFrontMatterSection("Index"), true);
+	assert.equal(isFrontMatterSection("Virtualization > Limited Direct Execution"), false);
 });
 
 test("wouldCreatePrerequisiteCycle prevents cycles and ignores rejected edges", () => {

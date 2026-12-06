@@ -15,11 +15,35 @@ from .pdf import extract_pdf
 SUPPORTED_TEXT_SUFFIXES = {".md", ".markdown", ".txt"}
 
 
+def parse_page_range(spec: str) -> tuple[int, int]:
+    """Parse a 1-based inclusive page range ('N' or 'A-B')."""
+    cleaned = spec.strip()
+    if not cleaned:
+        raise ValueError("Page range cannot be empty.")
+    if "-" in cleaned:
+        parts = cleaned.split("-", 1)
+        try:
+            start = int(parts[0].strip())
+            end = int(parts[1].strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid page range '{spec}'. Expected 'start-end' or 'page'.") from exc
+    else:
+        try:
+            start = end = int(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"Invalid page range '{spec}'. Expected 'start-end' or 'page'.") from exc
+
+    if start < 1 or end < 1 or start > end:
+        raise ValueError(f"Invalid page range '{spec}'. Pages must satisfy 1 <= start <= end.")
+    return (start, end)
+
+
 def extract_file(
     file_path: Path,
     domain_area: str,
     title: str | None = None,
     max_chars: int = 6000,
+    page_range: tuple[int, int] | None = None,
 ) -> ExtractedDocumentBundle:
     """Dispatch extraction by file signature/extension."""
     if not file_path.exists() or not file_path.is_file():
@@ -32,7 +56,13 @@ def extract_file(
         header = handle.read(5)
 
     if header == b"%PDF-" or suffix == ".pdf":
-        return extract_pdf(file_path, domain_area=domain_area, title=title, max_chars=max_chars)
+        return extract_pdf(
+            file_path,
+            domain_area=domain_area,
+            title=title,
+            max_chars=max_chars,
+            page_range=page_range,
+        )
     if suffix in SUPPORTED_TEXT_SUFFIXES:
         return extract_markdown(file_path, domain_area=domain_area, title=title, max_chars=max_chars)
 
@@ -50,6 +80,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--domain", required=True, help="Target domain area (e.g. operating_systems)")
     parser.add_argument("--title", default=None, help="Optional document title override")
     parser.add_argument(
+        "--pages",
+        default=None,
+        help="Optional 1-based inclusive page range for PDFs (e.g. '22-41' or '24')",
+    )
+    parser.add_argument(
         "--max-chars",
         type=int,
         default=6000,
@@ -63,11 +98,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        page_range = parse_page_range(args.pages) if args.pages else None
         bundle = extract_file(
             file_path=args.file_path,
             domain_area=args.domain,
             title=args.title,
             max_chars=args.max_chars,
+            page_range=page_range,
         )
         payload = json.dumps(bundle.to_dict(), ensure_ascii=False, indent=2)
         if args.out is not None:

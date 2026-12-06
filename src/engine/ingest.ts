@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
 	canonicalizeKey,
+	isFrontMatterSection,
+	normalizeTopicTitle,
 	type ExtractedDocumentBundle,
 	type RelationType,
 	type Topic,
@@ -39,6 +41,7 @@ export function resolveExtractorDir(): string {
 export interface RunExtractorOptions {
 	domainArea: string;
 	title?: string;
+	pages?: string;
 	maxChars?: number;
 	extractorDir?: string;
 }
@@ -61,6 +64,9 @@ export async function runPythonExtractor(
 	if (options.title) {
 		args.push("--title", options.title);
 	}
+	if (options.pages) {
+		args.push("--pages", options.pages);
+	}
 	if (options.maxChars) {
 		args.push("--max-chars", String(options.maxChars));
 	}
@@ -80,6 +86,7 @@ export interface IngestReport {
 	document_id: string;
 	title: string;
 	chunks_count: number;
+	chunks_skipped_front_matter: number;
 	skeleton_topics: number;
 	topics_created: number;
 	topics_merged: number;
@@ -111,6 +118,7 @@ interface LlmChunkExtractionPayload {
 export interface BuildGraphOptions {
 	useLlm?: boolean;
 	maxChunksForLlm?: number;
+	skipFrontMatter?: boolean;
 }
 
 /**
@@ -180,6 +188,7 @@ export async function ingestBundleIntoStore(
 
 	let topicsCreated = 0;
 	let topicsMerged = 0;
+	let chunksSkippedFrontMatter = 0;
 
 	if (options.useLlm !== false && llm) {
 		const digestMap = new Map<string, ExtractionDigestItem>();
@@ -191,10 +200,20 @@ export async function ingestBundleIntoStore(
 			});
 		}
 
+		const candidates = options.skipFrontMatter
+			? chunks.filter((c) => {
+					if (isFrontMatterSection(c.section_ref)) {
+						chunksSkippedFrontMatter++;
+						return false;
+					}
+					return true;
+				})
+			: chunks;
+
 		const chunkSlice =
 			options.maxChunksForLlm && options.maxChunksForLlm > 0
-				? chunks.slice(0, options.maxChunksForLlm)
-				: chunks;
+				? candidates.slice(0, options.maxChunksForLlm)
+				: candidates;
 
 		for (const chunk of chunkSlice) {
 			const extracted = await llm.chatJson<LlmChunkExtractionPayload>(
@@ -211,14 +230,15 @@ export async function ingestBundleIntoStore(
 
 			for (const rawTopic of Array.isArray(extracted.topics) ? extracted.topics : []) {
 				if (!rawTopic || typeof rawTopic.title !== "string" || !rawTopic.title.trim()) continue;
+				const normalizedTitle = normalizeTopicTitle(rawTopic.title);
 				const rawKey =
 					typeof rawTopic.canonical_key === "string" && rawTopic.canonical_key.trim()
 						? rawTopic.canonical_key
-						: rawTopic.title;
+						: normalizedTitle;
 				const key = canonicalizeKey(rawKey);
 				const existed = store.findTopicByCanonicalKey(doc.id, key);
 				const topic = store.upsertTopic({
-					title: rawTopic.title.trim(),
+					title: normalizedTitle,
 					canonical_key: key,
 					summary: typeof rawTopic.summary === "string" ? rawTopic.summary.trim() : "",
 					document_id: doc.id,
@@ -318,6 +338,7 @@ export async function ingestBundleIntoStore(
 		document_id: doc.id,
 		title: doc.title,
 		chunks_count: chunks.length,
+		chunks_skipped_front_matter: chunksSkippedFrontMatter,
 		skeleton_topics: skeletonCount,
 		topics_created: topicsCreated,
 		topics_merged: topicsMerged,

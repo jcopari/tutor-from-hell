@@ -26,7 +26,7 @@ function printHelp(): void {
 Usage:
   tfh init
   tfh health [--provider ollama|openai-compat] [--model <name>]
-  tfh ingest <file> --domain <area> [--title <title>] [--no-llm] [--max-chars <n>] [--max-chunks <n>] [--model <name>] [--json]
+  tfh ingest <file> --domain <area> [--title <title>] [--pages <a-b>] [--skip-front-matter] [--no-llm] [--max-chars <n>] [--max-chunks <n>] [--model <name>] [--json]
   tfh graph show [--doc <id>] [--json]
   tfh graph link <docA> <docB> [--model <name>] [--json]
   tfh graph review-links [--json]
@@ -125,6 +125,8 @@ async function main(): Promise<void> {
 				options: {
 					domain: { type: "string" },
 					title: { type: "string" },
+					pages: { type: "string" },
+					"skip-front-matter": { type: "boolean" },
 					"no-llm": { type: "boolean" },
 					"max-chars": { type: "string" },
 					"max-chunks": { type: "string" },
@@ -142,6 +144,7 @@ async function main(): Promise<void> {
 			const bundle = await runPythonExtractor(filePath, {
 				domainArea: values.domain,
 				title: values.title,
+				pages: values.pages,
 				maxChars,
 			});
 			const useLlm = !values["no-llm"];
@@ -152,13 +155,14 @@ async function main(): Promise<void> {
 			const report = await ingestBundleIntoStore(store, bundle, llm, {
 				useLlm,
 				maxChunksForLlm,
+				skipFrontMatter: Boolean(values["skip-front-matter"]),
 			});
 			if (values.json) {
 				console.log(JSON.stringify(report, null, 2));
 			} else {
 				console.log(`Ingested '${report.title}' (${report.document_id})`);
 				console.log(
-					`  Chunks: ${report.chunks_count} | Skeleton topics: ${report.skeleton_topics} | LLM topics: +${report.topics_created} (merged ${report.topics_merged})`,
+					`  Chunks: ${report.chunks_count} (skipped front-matter: ${report.chunks_skipped_front_matter}) | Skeleton topics: ${report.skeleton_topics} | LLM topics: +${report.topics_created} (merged ${report.topics_merged})`,
 				);
 				console.log(
 					`  Relations created: ${report.relations_created} | Cycles rejected: ${report.cycles_rejected}`,

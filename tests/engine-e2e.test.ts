@@ -432,3 +432,76 @@ test("ingestBundleIntoStore skips malformed LLM relations and non-string domains
 		store.close();
 	}
 });
+
+test("ingestBundleIntoStore skips front-matter chunks when skipFrontMatter is true and normalizes snake_case titles", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const bundle = {
+			schema_version: 1,
+			document: {
+				id: "doc_frontmatter",
+				title: "OSTEP Book",
+				file_path: "/tmp/ostep.md",
+				checksum: "ddd",
+				domain_area: "operating_systems",
+				total_pages: 3,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{
+					id: "doc_frontmatter_c0000",
+					chunk_index: 0,
+					section_ref: "Contents",
+					heading_path: ["Contents"],
+					page_start: 1,
+					page_end: 1,
+					content: "Chapter 1 ... Chapter 2 ...",
+					char_count: 27,
+					token_estimate: 7,
+				},
+				{
+					id: "doc_frontmatter_c0001",
+					chunk_index: 1,
+					section_ref: "Preface",
+					heading_path: ["Preface"],
+					page_start: 2,
+					page_end: 2,
+					content: "Welcome to OSTEP.",
+					char_count: 17,
+					token_estimate: 5,
+				},
+				{
+					id: "doc_frontmatter_c0002",
+					chunk_index: 2,
+					section_ref: "02 Introduction to Operating Systems",
+					heading_path: ["02 Introduction to Operating Systems"],
+					page_start: 3,
+					page_end: 3,
+					content: "Reliability and persistence are central.",
+					char_count: 40,
+					token_estimate: 10,
+				},
+			],
+		};
+
+		const llm = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					topics: [{ title: "system_reliability", canonical_key: "system-reliability", summary: "Fault tolerance." }],
+					relations: [],
+				}),
+			],
+		});
+
+		const report = await ingestBundleIntoStore(store, bundle, llm, { skipFrontMatter: true });
+		assert.equal(llm.calls.length, 1);
+		assert.equal(report.chunks_skipped_front_matter, 2);
+		assert.equal(report.topics_created, 1);
+		const topic = store.findTopicByCanonicalKey("doc_frontmatter", "system-reliability")!;
+		assert.equal(topic.title, "System Reliability");
+	} finally {
+		store.close();
+	}
+});
