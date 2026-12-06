@@ -130,6 +130,7 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 			store.recordAttempt({
 				topic_id: ldeTopic.id,
 				mode_id: "active_recall",
+				timestamp: new Date(Date.now() - 10 * 86_400_000).toISOString(),
 				duration_ms: 14_000,
 				self_rating: 3,
 				ai_outcome: "success",
@@ -162,6 +163,16 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		assert.equal(roadmapTextRes.code, 0);
 		assert.match(roadmapTextRes.stdout, /Recommended study path/);
 
+		// roadmap --due --json
+		const dueRoadmapRes = await runCli(["roadmap", "--due", "--json"], dbPath);
+		assert.equal(dueRoadmapRes.code, 0, dueRoadmapRes.stderr);
+		const dueRoadmapData = JSON.parse(dueRoadmapRes.stdout) as {
+			recommendations: Array<{ topic: { id: string }; fsrs: { is_due: boolean } | null }>;
+		};
+		assert.equal(dueRoadmapData.recommendations.length, 1);
+		assert.equal(dueRoadmapData.recommendations[0]!.topic.id, ldeTopic.id);
+		assert.equal(dueRoadmapData.recommendations[0]!.fsrs?.is_due, true);
+
 		// stats (global + --topic, json + text)
 		const statsJsonRes = await runCli(["stats", "--json"], dbPath);
 		assert.equal(statsJsonRes.code, 0);
@@ -171,6 +182,7 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		const statsTextRes = await runCli(["stats"], dbPath);
 		assert.equal(statsTextRes.code, 0);
 		assert.match(statsTextRes.stdout, /Career Skill Radar/);
+		assert.match(statsTextRes.stdout, /Due reviews:/);
 
 		const topicStatsJson = await runCli(["stats", "--topic", ldeTopic.id, "--json"], dbPath);
 		assert.equal(topicStatsJson.code, 0);

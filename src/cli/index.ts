@@ -4,7 +4,10 @@ import { stdin, stdout } from "node:process";
 import { parseArgs } from "node:util";
 import { exportForLearnHarness, importLearnHarnessGraph } from "../bridge/learnharness.ts";
 import {
+	createSchedule,
 	DEFAULT_STUDY_MODES,
+	formatInterval,
+	preview,
 	type SelfRating,
 	type StudyModeId,
 } from "../core/index.ts";
@@ -34,7 +37,7 @@ Usage:
   tfh graph reject-link <relation-id>
   tfh goals list [--json]
   tfh goals set <domain> <target_0_to_1> [weight] [label]
-  tfh roadmap [--domain <area>] [--limit <n>] [--json]
+  tfh roadmap [--domain <area>] [--due] [--limit <n>] [--json]
   tfh study [<topic-id>] [--mode active_recall|self_explanation|interleaving|practical_transfer] [--model <name>]
   tfh stats [--topic <id>] [--json]
   tfh export-learnharness --out <dir> [--doc <id>] [--json]
@@ -302,29 +305,46 @@ async function main(): Promise<void> {
 				args: rest,
 				options: {
 					domain: { type: "string" },
+					due: { type: "boolean" },
 					limit: { type: "string" },
 					json: { type: "boolean" },
 				},
 			});
 			const report = getDiagnosticsReport(store, {
 				domainFilter: values.domain,
+				onlyDue: Boolean(values.due),
 				roadmapLimit: values.limit ? Number(values.limit) : 5,
 			});
 			if (values.json) {
 				console.log(
 					JSON.stringify(
-						{ recommendations: report.recommendations, bottlenecks: report.bottlenecks },
+						{
+							recommendations: report.recommendations,
+							bottlenecks: report.bottlenecks,
+							due_count: report.due_count,
+						},
 						null,
 						2,
 					),
 				);
 			} else if (report.recommendations.length === 0) {
-				console.log("No pending study recommendations. Ingest a document with `tfh ingest` first.");
+				console.log(
+					values.due
+						? "No FSRS reviews due right now."
+						: "No pending study recommendations. Ingest a document with `tfh ingest` first.",
+				);
 			} else {
-				console.log("Recommended study path (prerequisites + gaps):");
+				console.log(
+					values.due
+						? "Due FSRS reviews:"
+						: "Recommended study path (prerequisites + gaps + FSRS):",
+				);
 				for (const [idx, rec] of report.recommendations.entries()) {
+					const fsrsLabel = rec.fsrs
+						? ` | fsrs=${rec.fsrs.is_due ? "DUE" : rec.fsrs.due_at.slice(0, 10)}`
+						: "";
 					console.log(
-						`${idx + 1}. ${rec.topic.title} (${rec.topic.id}) — priority=${rec.priority_score} | mastery=${Math.round(rec.mastery.overall_score * 100)}% | ${rec.unlocked ? "UNLOCKED" : "BLOCKED"}`,
+						`${idx + 1}. ${rec.topic.title} (${rec.topic.id}) — priority=${rec.priority_score} | mastery=${Math.round(rec.mastery.overall_score * 100)}%${fsrsLabel} | ${rec.unlocked ? "UNLOCKED" : "BLOCKED"}`,
 					);
 					for (const reason of rec.reasons) {
 						console.log(`   - ${reason}`);
@@ -391,8 +411,11 @@ async function main(): Promise<void> {
 					console.log(`Reference: ${evaluation.reference_answer}`);
 				}
 
+				const nowMs = Date.now();
+				const currentSched = store.getAllSchedules().get(challenge.topic.id) ?? createSchedule(nowMs);
+				const intervals = preview(currentSched, nowMs);
 				const ratingStr = await rl.question(
-					"\nSelf-rating [1=Again, 2=Hard, 3=Good, 4=Easy]: ",
+					`\nSelf-rating [1=Again (${formatInterval(intervals[1], nowMs)}), 2=Hard (${formatInterval(intervals[2], nowMs)}), 3=Good (${formatInterval(intervals[3], nowMs)}), 4=Easy (${formatInterval(intervals[4], nowMs)})]: `,
 				);
 				const parsedRating = Number(ratingStr.trim());
 				const selfRating: SelfRating =
@@ -414,9 +437,15 @@ async function main(): Promise<void> {
 					notes: notes.trim() || null,
 				});
 
+				const updatedSched = store.getAllSchedules().get(challenge.topic.id);
 				console.log(
 					`\nSaved! Topic mastery: overall=${Math.round(mastery.overall_score * 100)}% (comp=${Math.round(mastery.comprehension_score * 100)}%, ret=${Math.round(mastery.retention_score * 100)}%, trans=${Math.round(mastery.transfer_score * 100)}%) [${mastery.derived_status}]`,
 				);
+				if (updatedSched) {
+					console.log(
+						`Next FSRS review: ${new Date(updatedSched.due).toISOString().slice(0, 10)} (${formatInterval(updatedSched)})`,
+					);
+				}
 				if (mastery.calibration_gap !== null && mastery.calibration_gap > 0.2) {
 					console.log(
 						`Calibration alert: self-rating was +${Math.round(mastery.calibration_gap * 100)}% higher than AI rubric.`,
@@ -464,6 +493,10 @@ async function main(): Promise<void> {
 					console.log(
 						`  ${r.label.padEnd(28)} ${renderBar(r.current_score, r.target_level)} ${String(Math.round(r.current_score * 100)).padStart(3)}% / ${Math.round(r.target_level * 100)}% (${r.practiced_count}/${r.topic_count} topics)`,
 					);
+				}
+				console.log(`\nDue reviews: ${diag.due_count}`);
+				for (const d of diag.due_reviews.slice(0, 5)) {
+					console.log(`  - ${d.title} (${d.topic_id}): overdue=${d.fsrs.overdue_days}d`);
 				}
 				console.log("\n=== Study Modes ===");
 				for (const m of diag.mode_stats) {

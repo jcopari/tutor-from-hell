@@ -19,6 +19,19 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 		summary: "Split linear page table into hierarchical tree to save memory.",
 	});
 	store.addTopicDomain(topic.id, "operating_systems", 1.0);
+	const overdueTopic = store.upsertTopic({
+		id: "top_ostep_lde",
+		title: "Limited Direct Execution",
+		summary: "User/kernel mode transitions via trap table.",
+	});
+	store.addTopicDomain(overdueTopic.id, "operating_systems", 1.0);
+	store.recordAttempt({
+		topic_id: overdueTopic.id,
+		mode_id: "active_recall",
+		timestamp: new Date(Date.now() - 10 * 86_400_000).toISOString(),
+		duration_ms: 8000,
+		self_rating: 4,
+	});
 	store.close();
 
 	const serverPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/mcp/server.ts");
@@ -77,14 +90,15 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 
 		const listRes = await rpc(3, "tools/list");
 		const tools = (listRes.result as { tools: Array<{ name: string }> }).tools;
-		assert.equal(tools.length, 6);
+		assert.equal(tools.length, 7);
+		assert.ok(tools.some((t) => t.name === "tfh_get_due_reviews"));
 
 		const radarRes = await rpc(4, "tools/call", { name: "tfh_get_radar", arguments: {} });
 		const radarParsed = JSON.parse(
 			(radarRes.result as { content: Array<{ text: string }> }).content[0]!.text,
 		) as { radar: unknown[]; total_topics: number };
 		assert.ok(radarParsed.radar.length >= 6);
-		assert.equal(radarParsed.total_topics, 1);
+		assert.equal(radarParsed.total_topics, 2);
 
 		const listTopicsRes = await rpc(5, "tools/call", {
 			name: "tfh_list_topics",
@@ -93,18 +107,38 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 		const topicsList = JSON.parse(
 			(listTopicsRes.result as { content: Array<{ text: string }> }).content[0]!.text,
 		) as Array<{ id: string }>;
-		assert.equal(topicsList.length, 1);
-		assert.equal(topicsList[0]!.id, "top_ostep_paging");
+		assert.equal(topicsList.length, 2);
+		assert.ok(topicsList.some((t) => t.id === "top_ostep_paging"));
 
 		const ctxRes = await rpc(6, "tools/call", {
 			name: "tfh_get_topic_context",
-			arguments: { topic_id: "top_ostep_paging" },
+			arguments: { topic_id: "top_ostep_lde" },
 		});
 		const ctxParsed = JSON.parse(
 			(ctxRes.result as { content: Array<{ text: string }> }).content[0]!.text,
-		) as { topic: { id: string }; domains: Array<{ domain_area: string }> };
-		assert.equal(ctxParsed.topic.id, "top_ostep_paging");
+		) as { topic: { id: string }; domains: Array<{ domain_area: string }>; fsrs: { is_due: boolean } | null };
+		assert.equal(ctxParsed.topic.id, "top_ostep_lde");
 		assert.equal(ctxParsed.domains[0]!.domain_area, "operating_systems");
+		assert.equal(ctxParsed.fsrs?.is_due, true);
+
+		const dueRes = await rpc(13, "tools/call", {
+			name: "tfh_get_due_reviews",
+			arguments: { domain_area: "operating_systems" },
+		});
+		const dueParsed = JSON.parse(
+			(dueRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+		) as {
+			due_count: number;
+			due_reviews: Array<{
+				topic_id: string;
+				fsrs: { is_due: boolean };
+				previews: Record<string, string>;
+			}>;
+		};
+		assert.equal(dueParsed.due_count, 1);
+		assert.equal(dueParsed.due_reviews[0]!.topic_id, "top_ostep_lde");
+		assert.equal(dueParsed.due_reviews[0]!.fsrs.is_due, true);
+		assert.ok(typeof dueParsed.due_reviews[0]!.previews["3"] === "string");
 
 		const roadmapRes = await rpc(7, "tools/call", {
 			name: "tfh_get_roadmap",
@@ -113,7 +147,7 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 		const roadmapParsed = JSON.parse(
 			(roadmapRes.result as { content: Array<{ text: string }> }).content[0]!.text,
 		) as { recommendations: Array<{ topic: { id: string } }> };
-		assert.equal(roadmapParsed.recommendations[0]!.topic.id, "top_ostep_paging");
+		assert.equal(roadmapParsed.recommendations[0]!.topic.id, "top_ostep_lde");
 
 		const recordRes = await rpc(8, "tools/call", {
 			name: "tfh_record_attempt",
@@ -136,7 +170,7 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 		const statsParsed = JSON.parse(
 			(statsRes.result as { content: Array<{ text: string }> }).content[0]!.text,
 		) as { total_attempts: number };
-		assert.equal(statsParsed.total_attempts, 1);
+		assert.equal(statsParsed.total_attempts, 2);
 
 		// Error cases
 		const parseErr = await rawLine("{not json");

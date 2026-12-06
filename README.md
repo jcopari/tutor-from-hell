@@ -20,14 +20,15 @@ npm run tfh -- health
 ## OSTEP Quickstart
 
 ```sh
-# 1. Ingest a PDF chapter (or full book) into SQLite using Ollama
-npm run tfh -- ingest ./ostep-cpu-mechanisms.pdf --domain operating_systems --title "OSTEP: LDE"
+# 1. Ingest a PDF chapter (or page range, skipping Contents/Preface) into SQLite using Ollama
+npm run tfh -- ingest ./ostep.pdf --domain operating_systems --pages 22-41 --skip-front-matter --title "OSTEP Cap 1"
 
 # (Optional) Skeleton-only ingestion without LLM calls:
 npm run tfh -- ingest ./ostep-cpu-mechanisms.pdf --domain operating_systems --no-llm
 
-# 2. See what to study next (topological prerequisites + gap prioritization)
+# 2. See what to study next (topological prerequisites + gaps + FSRS-6 due reviews)
 npm run tfh -- roadmap
+npm run tfh -- roadmap --due
 
 # 3. Run an interactive study session (active_recall | self_explanation | interleaving | practical_transfer)
 npm run tfh -- study --mode self_explanation
@@ -69,7 +70,7 @@ Register `tutor-from-hell` in your MCP client config:
 }
 ```
 
-Exposed tools: `tfh_get_radar`, `tfh_get_roadmap`, `tfh_list_topics`, `tfh_get_topic_context`, `tfh_record_attempt`, `tfh_get_stats`.
+Exposed tools: `tfh_get_radar`, `tfh_get_roadmap`, `tfh_get_due_reviews`, `tfh_list_topics`, `tfh_get_topic_context`, `tfh_record_attempt`, `tfh_get_stats`.
 
 ## Tests & CI
 

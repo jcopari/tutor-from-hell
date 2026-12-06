@@ -1,7 +1,15 @@
 #!/usr/bin/env node
 import { createInterface } from "node:readline";
 import { stdin, stdout, stderr } from "node:process";
-import type { AiOutcome, SelfRating, StudyModeId } from "../core/index.ts";
+import {
+	createSchedule,
+	formatInterval,
+	preview,
+	summarizeFsrsSchedule,
+	type AiOutcome,
+	type SelfRating,
+	type StudyModeId,
+} from "../core/index.ts";
 import { commitStudyAttempt, getDiagnosticsReport } from "../engine/index.ts";
 import { defaultDbPath, TutorStore } from "../store/sqlite.ts";
 
@@ -91,6 +99,18 @@ const TOOL_DEFINITIONS = [
 			additionalProperties: false,
 		},
 	},
+	{
+		name: "tfh_get_due_reviews",
+		description: "List topics whose FSRS-6 spaced-repetition review is due now, with interval previews for ratings 1-4.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				domain_area: { type: "string", description: "Optional domain filter" },
+				limit: { type: "number", description: "Maximum number of due reviews (default 10)" },
+			},
+			additionalProperties: false,
+		},
+	},
 ] as const;
 
 function writeResponse(payload: Record<string, unknown>): void {
@@ -131,12 +151,14 @@ function handleToolCall(store: TutorStore, name: string, args: Record<string, un
 			if (!topic) {
 				throw new Error(`Topic not found: ${topicId}`);
 			}
+			const sched = store.getAllSchedules().get(topicId);
 			return {
 				topic,
 				domains: store.listTopicDomains(topicId),
 				chunks: store.getChunksForTopic(topicId),
 				relations: store.listRelations({ topicId }),
 				mastery: store.getAllMastery().get(topicId) ?? null,
+				fsrs: sched ? summarizeFsrsSchedule(sched) : null,
 				recent_attempts: store.listAttempts({ topicId }).slice(-10),
 			};
 		}
@@ -157,6 +179,31 @@ function handleToolCall(store: TutorStore, name: string, args: Record<string, un
 		}
 		case "tfh_get_stats": {
 			return getDiagnosticsReport(store);
+		}
+		case "tfh_get_due_reviews": {
+			const domainFilter = typeof args.domain_area === "string" ? args.domain_area : undefined;
+			const limit = typeof args.limit === "number" ? args.limit : 10;
+			const now = new Date();
+			const nowMs = now.getTime();
+			const diag = getDiagnosticsReport(store, { domainFilter, now });
+			const schedules = store.getAllSchedules();
+			const dueReviews = diag.due_reviews.slice(0, limit).map((entry) => {
+				const sched = schedules.get(entry.topic_id) ?? createSchedule(nowMs);
+				const prev = preview(sched, nowMs);
+				return {
+					...entry,
+					previews: {
+						1: formatInterval(prev[1], nowMs),
+						2: formatInterval(prev[2], nowMs),
+						3: formatInterval(prev[3], nowMs),
+						4: formatInterval(prev[4], nowMs),
+					},
+				};
+			});
+			return {
+				due_count: diag.due_count,
+				due_reviews: dueReviews,
+			};
 		}
 		default:
 			throw new Error(`Unknown tool: ${name}`);
