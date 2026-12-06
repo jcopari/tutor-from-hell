@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -52,6 +53,7 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		const helpRes = await runCli(["--help"], dbPath);
 		assert.equal(helpRes.code, 0);
 		assert.match(helpRes.stdout, /Usage:/);
+		assert.match(helpRes.stdout, /tfh serve/);
 
 		const initRes = await runCli(["init"], dbPath);
 		assert.equal(initRes.code, 0);
@@ -221,6 +223,60 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 			assert.match(badRes.stderr, /Error:/);
 		}
 	} finally {
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("CLI serve: starts local HTTP visualizer on port 0, serves UI + API, and shuts down cleanly on SIGTERM", async () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-serve-"));
+	const dbPath = path.join(tmpDir, "serve-test.db");
+
+	const store = new TutorStore(dbPath);
+	const topic = store.upsertTopic({ id: "top_srv", title: "Page Faults", summary: "OS page fault trap" });
+	store.addTopicDomain(topic.id, "operating_systems", 1.0);
+	store.close();
+
+	const child = spawn(process.execPath, [CLI_PATH, "serve", "--port", "0"], {
+		env: { ...process.env, TFH_DB_PATH: dbPath },
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+
+	const rl = createInterface({ input: child.stdout });
+	try {
+		const url = await new Promise<string>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error("Timed out waiting for tfh serve URL")), 5000);
+			rl.on("line", (line) => {
+				const match = line.match(/https?:\/\/127\.0\.0\.1:\d+/);
+				if (match) {
+					clearTimeout(timer);
+					resolve(match[0]);
+				}
+			});
+			child.once("exit", (code) => {
+				clearTimeout(timer);
+				reject(new Error(`tfh serve exited prematurely with code ${code}`));
+			});
+		});
+
+		const htmlResp = await fetch(`${url}/`);
+		assert.equal(htmlResp.status, 200);
+		const html = await htmlResp.text();
+		assert.ok(html.includes('id="radar-svg"'));
+		assert.ok(html.includes('id="graph-svg"'));
+
+		const apiResp = await fetch(`${url}/api/overview`);
+		assert.equal(apiResp.status, 200);
+		const overview = (await apiResp.json()) as { total_topics: number };
+		assert.equal(overview.total_topics, 1);
+
+		const exitCode = await new Promise<number | null>((resolve) => {
+			child.once("exit", (code) => resolve(code));
+			child.kill("SIGTERM");
+		});
+		assert.equal(exitCode, 0);
+	} finally {
+		rl.close();
+		if (!child.killed) child.kill("SIGKILL");
 		rmSync(tmpDir, { recursive: true, force: true });
 	}
 });

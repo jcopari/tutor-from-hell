@@ -22,6 +22,7 @@ import {
 } from "../engine/index.ts";
 import { createProviderFromEnv } from "../llm/index.ts";
 import { defaultDbPath, TutorStore } from "../store/sqlite.ts";
+import { createWebServer } from "../web/index.ts";
 
 function printHelp(): void {
 	console.log(`tutor-from-hell (tfh) — Unix Study & Knowledge Graph Engine
@@ -29,6 +30,7 @@ function printHelp(): void {
 Usage:
   tfh init
   tfh health [--provider ollama|openai-compat] [--model <name>]
+  tfh serve [--port <n>] [--host <addr>]
   tfh ingest <file> --domain <area> [--title <title>] [--pages <a-b>] [--skip-front-matter] [--no-llm] [--max-chars <n>] [--max-chunks <n>] [--model <name>] [--json]
   tfh graph show [--doc <id>] [--json]
   tfh graph link <docA> <docB> [--model <name>] [--json]
@@ -116,6 +118,39 @@ async function main(): Promise<void> {
 				console.log(`Note: ${health.error}`);
 			}
 		}
+		return;
+	}
+
+	if (cmd === "serve") {
+		const { values } = parseArgs({
+			args: rest,
+			options: {
+				port: { type: "string" },
+				host: { type: "string" },
+			},
+		});
+		const port = values.port !== undefined ? Number(values.port) : 4173;
+		if (!Number.isInteger(port) || port < 0 || port > 65535) {
+			throw new Error(`Invalid port '${values.port}'. Expected integer 0..65535.`);
+		}
+		const host = values.host || "127.0.0.1";
+		const serveStore = new TutorStore(defaultDbPath());
+		const web = createWebServer(serveStore);
+		const info = await web.start(port, host);
+		console.log(`tutor-from-hell visualizer running at ${info.url} (db=${defaultDbPath()})`);
+		await new Promise<void>((resolve) => {
+			let closing = false;
+			const shutdown = () => {
+				if (closing) return;
+				closing = true;
+				web.stop().finally(() => {
+					serveStore.close();
+					resolve();
+				});
+			};
+			process.once("SIGINT", shutdown);
+			process.once("SIGTERM", shutdown);
+		});
 		return;
 	}
 

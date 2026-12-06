@@ -35,6 +35,9 @@ npm run tfh -- study --mode self_explanation
 
 # 4. Inspect Career Skill Radar, bottlenecks, mode failure rates, and calibration alerts
 npm run tfh -- stats
+
+# 5. Open the lightweight local visualizer (Hexagonal Radar + Interactive Graph + Inspector)
+npm run serve
 ```
 
 ## Inter-Book Linking & LearnHarness Bridge

@@ -74,6 +74,7 @@ export function createWebServer(store: TutorStore): WebServerHandle {
 					if (err) reject(err);
 					else resolve();
 				});
+				server.closeAllConnections();
 			});
 		},
 	};
