@@ -505,3 +505,46 @@ test("ingestBundleIntoStore skips front-matter chunks when skipFrontMatter is tr
 		store.close();
 	}
 });
+
+test("getDiagnosticsReport returns sorted FSRS due_reviews and due_count", () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const tOld = store.upsertTopic({ id: "t_old", title: "Old Overdue" });
+		const tMid = store.upsertTopic({ id: "t_mid", title: "Mid Overdue" });
+		const tFuture = store.upsertTopic({ id: "t_future", title: "Future Review" });
+		for (const t of [tOld, tMid, tFuture]) {
+			store.addTopicDomain(t.id, "operating_systems");
+		}
+
+		store.recordAttempt({
+			topic_id: tOld.id,
+			mode_id: "active_recall",
+			timestamp: "2026-11-10T10:00:00Z",
+			duration_ms: 5000,
+			self_rating: 4,
+		});
+		store.recordAttempt({
+			topic_id: tMid.id,
+			mode_id: "active_recall",
+			timestamp: "2026-11-28T10:00:00Z",
+			duration_ms: 5000,
+			self_rating: 4,
+		});
+		store.recordAttempt({
+			topic_id: tFuture.id,
+			mode_id: "active_recall",
+			timestamp: "2026-12-06T10:00:00Z",
+			duration_ms: 5000,
+			self_rating: 4,
+		});
+
+		const diag = getDiagnosticsReport(store, { now: new Date("2026-12-06T12:00:00Z") });
+		assert.equal(diag.due_count, 2);
+		assert.equal(diag.due_reviews.length, 2);
+		assert.equal(diag.due_reviews[0]!.topic_id, "t_old");
+		assert.equal(diag.due_reviews[1]!.topic_id, "t_mid");
+		assert.ok(diag.due_reviews[0]!.fsrs.overdue_days > diag.due_reviews[1]!.fsrs.overdue_days);
+	} finally {
+		store.close();
+	}
+});

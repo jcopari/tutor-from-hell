@@ -7,6 +7,7 @@ import {
 	computeTopicMastery,
 	DEFAULT_CAREER_GOALS,
 	DEFAULT_STUDY_MODES,
+	replayScheduleFromAttempts,
 	wouldCreatePrerequisiteCycle,
 	type AiOutcome,
 	type Attempt,
@@ -14,6 +15,7 @@ import {
 	type Chunk,
 	type DocumentSource,
 	type ExtractedDocumentBundle,
+	type FsrsSchedule,
 	type ModeStatsEntry,
 	type RelationStatus,
 	type RelationType,
@@ -799,6 +801,24 @@ export class TutorStore {
 		const result = new Map<string, TopicMastery>();
 		for (const topic of topics) {
 			result.set(topic.id, computeTopicMastery(topic.id, grouped.get(topic.id) ?? [], now));
+		}
+		return result;
+	}
+
+	getAllSchedules(): Map<string, FsrsSchedule> {
+		const allAttempts = this.listAttempts();
+		const grouped = new Map<string, Attempt[]>();
+		for (const att of allAttempts) {
+			const list = grouped.get(att.topic_id);
+			if (list) list.push(att);
+			else grouped.set(att.topic_id, [att]);
+		}
+		const result = new Map<string, FsrsSchedule>();
+		for (const [topicId, topicAttempts] of grouped) {
+			const sched = replayScheduleFromAttempts(topicAttempts);
+			if (sched) {
+				result.set(topicId, sched);
+			}
 		}
 		return result;
 	}

@@ -152,15 +152,35 @@ export interface DomainRadarEntry {
 	weakest_topic_ids: string[];
 }
 
+export interface TopicFsrsSummary {
+	state: 0 | 1 | 2 | 3;
+	due_at: string;
+	is_due: boolean;
+	overdue_days: number;
+	scheduled_days: number;
+	reps: number;
+	lapses: number;
+	stability: number;
+	difficulty: number;
+}
+
 export interface RoadmapRecommendation {
 	topic: Topic;
 	mastery: TopicMastery;
+	fsrs: TopicFsrsSummary | null;
 	priority_score: number;
 	unlocked: boolean;
 	blocking_prerequisites: string[];
 	downstream_count: number;
 	domains: string[];
 	reasons: string[];
+}
+
+export interface DueReviewEntry {
+	topic_id: string;
+	title: string;
+	fsrs: TopicFsrsSummary;
+	domains: string[];
 }
 
 export interface BottleneckReport {
@@ -184,6 +204,8 @@ export interface ModeStatsEntry {
 export interface StudyDiagnostics {
 	radar: DomainRadarEntry[];
 	recommendations: RoadmapRecommendation[];
+	due_reviews: DueReviewEntry[];
+	due_count: number;
 	bottlenecks: BottleneckReport[];
 	mode_stats: ModeStatsEntry[];
 	overconfident_topics: Array<{ topic_id: string; title: string; calibration_gap: number }>;
