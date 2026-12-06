@@ -380,3 +380,55 @@ test("Engine edge cases: cycle rejection, canonical merge, cross-book suggestion
 		store.close();
 	}
 });
+
+test("ingestBundleIntoStore skips malformed LLM relations and non-string domains without crashing", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const bundle = {
+			schema_version: 1,
+			document: {
+				id: "doc_malformed",
+				title: "Malformed Test",
+				file_path: "/tmp/malformed.md",
+				checksum: "ccc",
+				domain_area: "operating_systems",
+				total_pages: 1,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{
+					id: "doc_malformed_c0000",
+					chunk_index: 0,
+					section_ref: "Intro",
+					heading_path: ["Intro"],
+					page_start: 1,
+					page_end: 1,
+					content: "OS acts as a resource manager.",
+					char_count: 30,
+					token_estimate: 8,
+				},
+			],
+		};
+		const llm = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					topics: [
+						{ title: "Resource Manager", canonical_key: "resource-manager", summary: "OS role", domains: [null, 123, "systems"] },
+					],
+					relations: [
+						{ source_key: "resource-manager" }, // missing target_key & relation_type
+						{ target_key: "resource-manager", relation_type: "related_to" }, // missing source_key
+						{ source_key: "resource-manager", target_key: "intro", relation_type: null }, // non-string relation_type
+					],
+				}),
+			],
+		});
+
+		const report = await ingestBundleIntoStore(store, bundle, llm);
+		assert.equal(report.topics_created, 1);
+	} finally {
+		store.close();
+	}
+});

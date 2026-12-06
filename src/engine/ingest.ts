@@ -209,14 +209,18 @@ export async function ingestBundleIntoStore(
 			const sectionTopic = sectionTopicByRef.get(chunk.section_ref || doc.title) ?? rootTopic;
 			const localKeyToId = new Map<string, string>();
 
-			for (const rawTopic of extracted.topics ?? []) {
-				if (!rawTopic.title || !rawTopic.title.trim()) continue;
-				const key = canonicalizeKey(rawTopic.canonical_key || rawTopic.title);
+			for (const rawTopic of Array.isArray(extracted.topics) ? extracted.topics : []) {
+				if (!rawTopic || typeof rawTopic.title !== "string" || !rawTopic.title.trim()) continue;
+				const rawKey =
+					typeof rawTopic.canonical_key === "string" && rawTopic.canonical_key.trim()
+						? rawTopic.canonical_key
+						: rawTopic.title;
+				const key = canonicalizeKey(rawKey);
 				const existed = store.findTopicByCanonicalKey(doc.id, key);
 				const topic = store.upsertTopic({
 					title: rawTopic.title.trim(),
 					canonical_key: key,
-					summary: (rawTopic.summary || "").trim(),
+					summary: typeof rawTopic.summary === "string" ? rawTopic.summary.trim() : "",
 					document_id: doc.id,
 					section_ref: chunk.section_ref,
 				});
@@ -236,10 +240,13 @@ export async function ingestBundleIntoStore(
 
 				store.linkTopicChunk(topic.id, chunk.id, 1.0);
 				store.addTopicDomain(topic.id, doc.domain_area, 1.0);
-				for (const extraDomain of rawTopic.domains ?? []) {
-					const cleanDomain = extraDomain.trim().toLowerCase();
-					if (cleanDomain && cleanDomain !== doc.domain_area) {
-						store.addTopicDomain(topic.id, cleanDomain, 0.7);
+				if (Array.isArray(rawTopic.domains)) {
+					for (const extraDomain of rawTopic.domains) {
+						if (typeof extraDomain !== "string") continue;
+						const cleanDomain = extraDomain.trim().toLowerCase();
+						if (cleanDomain && cleanDomain !== doc.domain_area) {
+							store.addTopicDomain(topic.id, cleanDomain, 0.7);
+						}
 					}
 				}
 
@@ -257,7 +264,16 @@ export async function ingestBundleIntoStore(
 				}
 			}
 
-			for (const rel of extracted.relations ?? []) {
+			for (const rel of Array.isArray(extracted.relations) ? extracted.relations : []) {
+				if (
+					!rel ||
+					typeof rel.source_key !== "string" ||
+					typeof rel.target_key !== "string" ||
+					!rel.source_key.trim() ||
+					!rel.target_key.trim()
+				) {
+					continue;
+				}
 				const sourceKey = canonicalizeKey(rel.source_key);
 				const targetKey = canonicalizeKey(rel.target_key);
 				const sourceId =
@@ -272,7 +288,10 @@ export async function ingestBundleIntoStore(
 				if (!sourceId || !targetId || sourceId === targetId) {
 					continue;
 				}
-				const relType = normalizeRelationType(rel.relation_type);
+				const relType =
+					typeof rel.relation_type === "string"
+						? normalizeRelationType(rel.relation_type)
+						: "related_to";
 				try {
 					store.addRelation({
 						source_topic_id: sourceId,
