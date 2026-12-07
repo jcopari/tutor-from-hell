@@ -139,10 +139,17 @@ export function computeTopicMastery(
 		calibrated.length > 0
 			? Number(
 					(
-						calibrated.reduce(
-							(sum, a) => sum + (normalizeSelfRating(a.self_rating) - Math.max(0, Math.min(1, a.ai_score!))),
-							0,
-						) / calibrated.length
+						calibrated.reduce((sum, a) => {
+							const ratingForCalibration =
+								a.confidence_pre !== undefined && a.confidence_pre !== null
+									? a.confidence_pre
+									: a.self_rating;
+							return (
+								sum +
+								(normalizeSelfRating(ratingForCalibration) -
+									Math.max(0, Math.min(1, a.ai_score!)))
+							);
+						}, 0) / calibrated.length
 					).toFixed(3),
 				)
 			: null;

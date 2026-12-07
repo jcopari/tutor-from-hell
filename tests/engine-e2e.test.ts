@@ -754,18 +754,20 @@ test("Gap-targeted study: persists missing_concepts, prioritizes gap-relevant ch
 		assert.ok(selected.some((c) => c.id === "c3"));
 
 		// Unresolved gap extraction accumulates and clears on strong success with empty missing_concepts
-		commitStudyAttempt(store, {
+		store.recordAttempt({
 			topic_id: topic.id,
 			mode_id: "active_recall",
+			timestamp: "2026-12-06T12:00:00Z",
 			duration_ms: 10_000,
 			self_rating: 2,
 			ai_outcome: "partial",
 			ai_score: 0.5,
 			missing_concepts: ["TLB shootdown via IPI", "Stale cache flush"],
 		});
-		commitStudyAttempt(store, {
+		store.recordAttempt({
 			topic_id: topic.id,
 			mode_id: "self_explanation",
+			timestamp: "2026-12-06T12:01:00Z",
 			duration_ms: 9_000,
 			self_rating: 2,
 			ai_outcome: "partial",
@@ -801,6 +803,32 @@ test("Gap-targeted study: persists missing_concepts, prioritizes gap-relevant ch
 			missing_concepts: [],
 		});
 		assert.deepEqual(extractUnresolvedGaps(store.listAttempts({ topicId: topic.id })), []);
+	} finally {
+		store.close();
+	}
+});
+
+test("Blind practice challenge instructs LLM not to reveal topic title", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const topic = store.upsertTopic({
+			id: "top_blind_tlb",
+			title: "Translation Lookaside Buffer",
+			summary: "Hardware cache for page translations.",
+		});
+		const llm = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					prompt: "Why does a context switch between processes often require flushing or tagging cached translations?",
+					expected_points: ["Address translation cache invalidation", "ASIDs"],
+				}),
+			],
+		});
+		const challenge = await generateStudyChallenge(store, llm, topic.id, "practical_transfer", {
+			blind: true,
+		});
+		assert.equal(challenge.blind, true);
+		assert.match(llm.calls[0]!.messages[0]!.content, /BLIND PRACTICE MODE/);
 	} finally {
 		store.close();
 	}

@@ -52,6 +52,7 @@ test("TutorStore schema, cycle guard, relation approval, and attempt aggregation
 			topic_id: t1.id,
 			mode_id: "self_explanation",
 			duration_ms: 18_500,
+			confidence_pre: 4,
 			self_rating: 3,
 			ai_outcome: "partial",
 			ai_score: 0.65,
@@ -60,6 +61,7 @@ test("TutorStore schema, cycle guard, relation approval, and attempt aggregation
 		});
 
 		const savedAttempts = store.listAttempts({ topicId: t1.id });
+		assert.equal(savedAttempts[0]!.confidence_pre, 4);
 		assert.deepEqual(savedAttempts[0]!.missing_concepts, [
 			"Privilege ring switch",
 			"Trap table boot init",
@@ -198,17 +200,20 @@ test("TutorStore idempotently migrates legacy attempts table missing missing_con
 			const attempts = store.listAttempts({ topicId: "t_legacy" });
 			assert.equal(attempts.length, 1);
 			assert.deepEqual(attempts[0]!.missing_concepts, []);
+			assert.equal(attempts[0]!.confidence_pre, null);
 
 			store.recordAttempt({
 				topic_id: "t_legacy",
 				mode_id: "active_recall",
 				duration_ms: 4000,
+				confidence_pre: 3,
 				self_rating: 2,
 				missing_concepts: ["Kernel stack frame"],
 			});
 			const after = store.listAttempts({ topicId: "t_legacy" });
 			assert.equal(after.length, 2);
 			assert.deepEqual(after[1]!.missing_concepts, ["Kernel stack frame"]);
+			assert.equal(after[1]!.confidence_pre, 3);
 		} finally {
 			store.close();
 		}

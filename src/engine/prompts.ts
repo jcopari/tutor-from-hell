@@ -100,6 +100,7 @@ export function buildStudyChallengeMessages(params: {
 	neighbors: ReadonlyArray<{ title: string; relation_type: string; summary: string }>;
 	recentAttempts: ReadonlyArray<Attempt>;
 	unresolvedGaps?: ReadonlyArray<string>;
+	blind?: boolean;
 }): ChatMessage[] {
 	const chunkBlock =
 		params.chunks.length > 0
@@ -130,12 +131,17 @@ export function buildStudyChallengeMessages(params: {
 			? `Unresolved Missing Concepts to Target:\n${params.unresolvedGaps.map((g) => `- ${g}`).join("\n")}\n\n`
 			: "";
 
+	const blindInstruction = params.blind
+		? "BLIND PRACTICE MODE: Do NOT mention the topic title verbatim or give away its textbook name in the question prompt. Present a scenario, symptom, or mechanism question where the learner must identify and apply the underlying concept unprompted.\n"
+		: "";
+
 	return [
 		{
 			role: "system",
 			content:
 				"You are a rigorous technical tutor grounded in primary textbook evidence.\n" +
 				`${MODE_INSTRUCTIONS[params.modeId]}\n` +
+				blindInstruction +
 				"Do NOT reveal the answer in the prompt. Prioritize probing any Unresolved Missing Concepts listed below instead of repeating already-mastered basics.\n" +
 				"Return valid JSON ONLY matching:\n" +
 				'{\n  "prompt": string,\n  "expected_points": string[]\n}',

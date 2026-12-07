@@ -215,6 +215,7 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 				topic_id: "top_ostep_paging",
 				mode_id: "practical_transfer",
 				duration_ms: 9500,
+				confidence_pre: 4,
 				self_rating: 3,
 				ai_outcome: "partial",
 				ai_score: 0.7,
@@ -224,8 +225,9 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 		});
 		const recordParsed = JSON.parse(
 			(recordRes.result as { content: Array<{ text: string }> }).content[0]!.text,
-		) as { mastery: { attempt_count: number } };
+		) as { attempt: { confidence_pre: number | null }; mastery: { attempt_count: number } };
 		assert.equal(recordParsed.mastery.attempt_count, 1);
+		assert.equal(recordParsed.attempt.confidence_pre, 4);
 
 		const pagingCtxRes = await rpc(18, "tools/call", {
 			name: "tfh_get_topic_context",

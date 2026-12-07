@@ -87,6 +87,7 @@ const TOOL_DEFINITIONS = [
 					enum: ["active_recall", "self_explanation", "interleaving", "practical_transfer"],
 				},
 				duration_ms: { type: "number" },
+				confidence_pre: { type: "number", enum: [1, 2, 3, 4] },
 				self_rating: { type: "number", enum: [1, 2, 3, 4] },
 				ai_outcome: { type: "string", enum: ["success", "partial", "fail"] },
 				ai_score: { type: "number", minimum: 0, maximum: 1 },
@@ -219,6 +220,13 @@ function handleToolCall(store: TutorStore, name: string, args: Record<string, un
 				topic_id: String(args.topic_id),
 				mode_id: String(args.mode_id) as StudyModeId,
 				duration_ms: Number(args.duration_ms),
+				confidence_pre:
+					args.confidence_pre === 1 ||
+					args.confidence_pre === 2 ||
+					args.confidence_pre === 3 ||
+					args.confidence_pre === 4
+						? (args.confidence_pre as SelfRating)
+						: null,
 				self_rating: Number(args.self_rating) as SelfRating,
 				ai_outcome: typeof args.ai_outcome === "string" ? (args.ai_outcome as AiOutcome) : null,
 				ai_score: typeof args.ai_score === "number" ? args.ai_score : null,

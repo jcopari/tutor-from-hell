@@ -634,3 +634,31 @@ test("recommendStudyMode adapts across untried, overconfident/failed, comprehens
 	assert.equal(recRes.recommendations[0]!.recommended_mode, "active_recall");
 	assert.ok(recRes.recommendations[0]!.recommended_mode_reason.length > 0);
 });
+
+test("computeTopicMastery prefers confidence_pre over post-feedback self_rating for calibration_gap", () => {
+	const now = new Date("2026-12-06T12:00:00Z");
+	const att: Attempt = {
+		id: "conf_1",
+		topic_id: "t_conf",
+		mode_id: "active_recall",
+		timestamp: "2026-12-06T11:00:00Z",
+		duration_ms: 12_000,
+		confidence_pre: 4,
+		self_rating: 1,
+		ai_outcome: "fail",
+		ai_score: 0.2,
+		ai_feedback: "Overconfident before feedback, honest FSRS rating after.",
+		prompt_text: null,
+		user_response: null,
+		notes: null,
+	};
+	const mPre = computeTopicMastery("t_conf", [att], now);
+	assert.equal(mPre.calibration_gap, 0.8);
+
+	const mFallback = computeTopicMastery(
+		"t_conf",
+		[{ ...att, id: "conf_2", confidence_pre: null }],
+		now,
+	);
+	assert.equal(mFallback.calibration_gap, -0.2);
+});

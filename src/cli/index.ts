@@ -49,7 +49,7 @@ Usage:
   tfh goals list [--json]
   tfh goals set <domain> <target_0_to_1> [weight] [label]
   tfh roadmap [--domain <area>] [--due] [--limit <n>] [--json]
-  tfh study [<topic-id>] [--mode auto|active_recall|self_explanation|interleaving|practical_transfer] [--editor] [--delimiter <token>] [--model <name>] [--no-think]
+  tfh study [<topic-id>] [--mode auto|active_recall|self_explanation|interleaving|practical_transfer] [--blind] [--editor] [--delimiter <token>] [--model <name>] [--no-think]
   tfh stats [--topic <id>] [--json]
   tfh export-learnharness --out <dir> [--doc <id>] [--json]
   tfh import-learnharness <lh-data-dir> --domain <area> [--json]
@@ -545,6 +545,7 @@ async function main(): Promise<void> {
 					provider: { type: "string" },
 					model: { type: "string" },
 					"no-think": { type: "boolean" },
+					blind: { type: "boolean" },
 					editor: { type: "boolean" },
 					delimiter: { type: "string" },
 				},
@@ -590,19 +591,29 @@ async function main(): Promise<void> {
 				model: values.model,
 				think: values["no-think"] ? false : undefined,
 			});
-			const challenge = await generateStudyChallenge(store, llm, topicId, selectedMode);
+			const blindMode = Boolean(values.blind);
+			const challenge = await generateStudyChallenge(store, llm, topicId, selectedMode, {
+				blind: blindMode,
+			});
 
-			console.log(`\n=== Study Session: ${challenge.topic.title} [${challenge.mode_id}] ===`);
-			if (challenge.context_refs.length > 0) {
-				const ref = challenge.context_refs[0]!;
-				console.log(`Source: ${ref.section_ref} (pp. ${ref.page_start}-${ref.page_end})`);
+			if (blindMode) {
+				console.log(`\n=== Blind Study Session [${challenge.mode_id}] ===`);
+				console.log("Topic & source hidden until you submit your answer.");
+			} else {
+				console.log(`\n=== Study Session: ${challenge.topic.title} [${challenge.mode_id}] ===`);
+				if (challenge.context_refs.length > 0) {
+					const ref = challenge.context_refs[0]!;
+					console.log(`Source: ${ref.section_ref} (pp. ${ref.page_start}-${ref.page_end})`);
+				}
 			}
 			console.log(`\n${challenge.prompt}\n`);
 
-			const headerLines = [
-				`Topic: ${challenge.topic.title} [${challenge.mode_id}]`,
-				...challenge.prompt.split(/\r?\n/),
-			];
+			const headerLines = blindMode
+				? ["Blind Study Session", ...challenge.prompt.split(/\r?\n/)]
+				: [
+						`Topic: ${challenge.topic.title} [${challenge.mode_id}]`,
+						...challenge.prompt.split(/\r?\n/),
+					];
 			const reader = createLineReader(stdin, stdout);
 			try {
 				const startedAt = Date.now();
@@ -614,9 +625,26 @@ async function main(): Promise<void> {
 						});
 				const durationMs = Date.now() - startedAt;
 
+				const confStr =
+					(await reader.question(
+						"Pre-feedback confidence [1=Guessing, 2=Shaky, 3=Confident, 4=Certain] (Enter to skip): ",
+					)) ?? "";
+				const parsedConf = Number(confStr.trim());
+				const confidencePre: SelfRating | null =
+					parsedConf === 1 || parsedConf === 2 || parsedConf === 3 || parsedConf === 4
+						? parsedConf
+						: null;
+
 				console.log("\nEvaluating with AI rubric...");
 				const evaluation = await evaluateStudyAnswer(store, llm, challenge, userResponse);
 
+				if (blindMode) {
+					console.log(`\nRevealed topic: ${challenge.topic.title} (${challenge.topic.id})`);
+					if (challenge.context_refs.length > 0) {
+						const ref = challenge.context_refs[0]!;
+						console.log(`Source: ${ref.section_ref} (pp. ${ref.page_start}-${ref.page_end})`);
+					}
+				}
 				console.log(
 					`\nAI Outcome: ${evaluation.ai_outcome.toUpperCase()} (score=${Math.round(evaluation.ai_score * 100)}%, time=${(durationMs / 1000).toFixed(1)}s)`,
 				);
@@ -652,6 +680,7 @@ async function main(): Promise<void> {
 					topic_id: challenge.topic.id,
 					mode_id: challenge.mode_id,
 					duration_ms: durationMs,
+					confidence_pre: confidencePre,
 					self_rating: selfRating,
 					ai_outcome: evaluation.ai_outcome,
 					ai_score: evaluation.ai_score,

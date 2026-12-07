@@ -171,6 +171,7 @@ export class TutorStore {
 				mode_id TEXT NOT NULL REFERENCES study_modes(id),
 				timestamp TEXT NOT NULL,
 				duration_ms INTEGER NOT NULL,
+				confidence_pre INTEGER,
 				self_rating INTEGER NOT NULL,
 				ai_outcome TEXT,
 				ai_score REAL,
@@ -186,6 +187,9 @@ export class TutorStore {
 		const attemptCols = this.db.prepare("PRAGMA table_info(attempts)").all() as SqlRow[];
 		if (!attemptCols.some((c) => asString(c.name) === "missing_concepts_json")) {
 			this.db.exec("ALTER TABLE attempts ADD COLUMN missing_concepts_json TEXT NOT NULL DEFAULT '[]';");
+		}
+		if (!attemptCols.some((c) => asString(c.name) === "confidence_pre")) {
+			this.db.exec("ALTER TABLE attempts ADD COLUMN confidence_pre INTEGER;");
 		}
 
 		const insertMode = this.db.prepare(
@@ -677,6 +681,7 @@ export class TutorStore {
 		mode_id: StudyModeId;
 		timestamp?: string;
 		duration_ms: number;
+		confidence_pre?: SelfRating | null;
 		self_rating: SelfRating;
 		ai_outcome?: AiOutcome | null;
 		ai_score?: number | null;
@@ -694,9 +699,9 @@ export class TutorStore {
 			this.db
 				.prepare(
 					`INSERT INTO attempts (
-						id, topic_id, mode_id, timestamp, duration_ms, self_rating,
+						id, topic_id, mode_id, timestamp, duration_ms, confidence_pre, self_rating,
 						ai_outcome, ai_score, ai_feedback, missing_concepts_json, prompt_text, user_response, notes
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				)
 				.run(
 					id,
@@ -704,6 +709,7 @@ export class TutorStore {
 					input.mode_id,
 					timestamp,
 					Math.max(0, Math.round(input.duration_ms)),
+					input.confidence_pre ?? null,
 					input.self_rating,
 					input.ai_outcome ?? null,
 					input.ai_score ?? null,
@@ -755,6 +761,7 @@ export class TutorStore {
 			mode_id: asString(row.mode_id) as StudyModeId,
 			timestamp: asString(row.timestamp),
 			duration_ms: asNumber(row.duration_ms),
+			confidence_pre: asNullableNumber(row.confidence_pre) as SelfRating | null,
 			self_rating: asNumber(row.self_rating) as SelfRating,
 			ai_outcome: asNullableString(row.ai_outcome) as AiOutcome | null,
 			ai_score: asNullableNumber(row.ai_score),

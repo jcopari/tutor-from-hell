@@ -58,6 +58,7 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		assert.match(helpRes.stdout, /--no-think/);
 		assert.match(helpRes.stdout, /--editor/);
 		assert.match(helpRes.stdout, /--delimiter/);
+		assert.match(helpRes.stdout, /--blind/);
 		assert.match(helpRes.stdout, /--mode auto\|/);
 
 		const initRes = await runCli(["init"], dbPath);
@@ -489,7 +490,7 @@ writeFileSync(p, head + "\\nEditor line 1\\n\\nEditor line 2\\n", "utf-8");
 	try {
 		const res1 = await runStudyWithInput(
 			["study", topic.id, "--provider", "openai-compat", "--model", "mock-m"],
-			"Paragraph one explaining LDE.\n\nParagraph two about trap table.\n.\n3\nGreat session\n",
+			"Paragraph one explaining LDE.\n\nParagraph two about trap table.\n.\n4\n3\nGreat session\n",
 		);
 		assert.equal(res1.code, 0, res1.stderr);
 		assert.match(res1.stdout, /Auto-selected mode: active_recall/);
@@ -498,22 +499,36 @@ writeFileSync(p, head + "\\nEditor line 1\\n\\nEditor line 2\\n", "utf-8");
 
 		const res2 = await runStudyWithInput(
 			["study", topic.id, "--editor", "--provider", "openai-compat", "--model", "mock-m"],
-			"4\nEditor note\n",
+			"3\n4\nEditor note\n",
 			{ EDITOR: `"${process.execPath}" "${editorScript}"` },
 		);
 		assert.equal(res2.code, 0, res2.stderr);
 		assert.match(res2.stdout, /Auto-selected mode: practical_transfer/);
 		assert.match(res2.stdout, /AI Outcome: SUCCESS/);
 
+		const res3 = await runStudyWithInput(
+			["study", topic.id, "--blind", "--provider", "openai-compat", "--model", "mock-m"],
+			"Trap table answer.\n.\n2\n3\nBlind note\n",
+		);
+		assert.equal(res3.code, 0, res3.stderr);
+		assert.match(res3.stdout, /=== Blind Study Session/);
+		const [beforeEval, afterEval] = res3.stdout.split("Evaluating with AI rubric...");
+		assert.ok(beforeEval && afterEval);
+		assert.equal(beforeEval.includes("Limited Direct Execution"), false);
+		assert.match(afterEval, /Revealed topic: Limited Direct Execution/);
+
 		const checkStore = new TutorStore(dbPath);
 		try {
 			const attempts = checkStore.listAttempts({ topicId: topic.id });
-			assert.equal(attempts.length, 2);
+			assert.equal(attempts.length, 3);
 			assert.equal(
 				attempts[0]!.user_response,
 				"Paragraph one explaining LDE.\n\nParagraph two about trap table.",
 			);
+			assert.equal(attempts[0]!.confidence_pre, 4);
 			assert.equal(attempts[1]!.user_response, "Editor line 1\n\nEditor line 2");
+			assert.equal(attempts[1]!.confidence_pre, 3);
+			assert.equal(attempts[2]!.confidence_pre, 2);
 		} finally {
 			checkStore.close();
 		}

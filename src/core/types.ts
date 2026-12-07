@@ -116,6 +116,7 @@ export interface Attempt {
 	mode_id: StudyModeId;
 	timestamp: string;
 	duration_ms: number;
+	confidence_pre?: SelfRating | null;
 	self_rating: SelfRating;
 	ai_outcome: AiOutcome | null;
 	ai_score: number | null;

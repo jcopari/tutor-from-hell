@@ -15,6 +15,7 @@ import { buildEvaluationMessages, buildStudyChallengeMessages } from "./prompts.
 export interface StudyChallenge {
 	topic: Topic;
 	mode_id: StudyModeId;
+	blind?: boolean;
 	prompt: string;
 	expected_points: string[];
 	context_refs: Array<{ chunk_id: string; section_ref: string; page_start: number; page_end: number }>;
@@ -130,6 +131,7 @@ export async function generateStudyChallenge(
 	llm: LlmProvider,
 	topicId: string,
 	modeId: StudyModeId,
+	opts: { blind?: boolean } = {},
 ): Promise<StudyChallenge> {
 	const topic = store.getTopic(topicId);
 	if (!topic) {
@@ -149,6 +151,7 @@ export async function generateStudyChallenge(
 			neighbors,
 			recentAttempts,
 			unresolvedGaps,
+			blind: Boolean(opts.blind),
 		}),
 	);
 
@@ -160,6 +163,7 @@ export async function generateStudyChallenge(
 	return {
 		topic,
 		mode_id: modeId,
+		blind: Boolean(opts.blind),
 		prompt,
 		expected_points: Array.isArray(raw.expected_points) ? raw.expected_points : [],
 		context_refs: chunks.map((c) => ({
@@ -218,6 +222,7 @@ export function commitStudyAttempt(
 		topic_id: string;
 		mode_id: StudyModeId;
 		duration_ms: number;
+		confidence_pre?: SelfRating | null;
 		self_rating: SelfRating;
 		ai_outcome?: AiOutcome | null;
 		ai_score?: number | null;
