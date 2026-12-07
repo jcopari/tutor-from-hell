@@ -193,9 +193,16 @@ test("handleApiRequest serves overview, graph, topic details, roadmap, and relat
 
 		const roadmapRes = handleApiRequest(store, "GET", "/api/roadmap?due=1&limit=5");
 		assert.equal(roadmapRes.status, 200);
-		const roadmap = JSON.parse(roadmapRes.body) as { recommendations: Array<{ topic: { id: string } }>; due_count: number };
+		const roadmap = JSON.parse(roadmapRes.body) as { recommendations: Array<{ topic: { id: string }; document_title?: string | null }>; due_count: number };
 		assert.equal(roadmap.due_count, 1);
 		assert.equal(roadmap.recommendations[0]!.topic.id, tRootId);
+		assert.equal(roadmap.recommendations[0]!.document_title, "OSTEP Virtualization");
+
+		const docRoadmapRes = handleApiRequest(store, "GET", `/api/roadmap?doc=${docId}&limit=5`);
+		assert.equal(docRoadmapRes.status, 200);
+		const docRoadmap = JSON.parse(docRoadmapRes.body) as { recommendations: Array<{ topic: { document_id: string | null } }> };
+		assert.ok(docRoadmap.recommendations.length >= 1);
+		assert.ok(docRoadmap.recommendations.every((r) => r.topic.document_id === docId));
 
 		// Relation status mutations
 		const badStatus = handleApiRequest(

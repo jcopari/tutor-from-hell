@@ -138,6 +138,7 @@ export interface TopicMastery {
 	avg_duration_ms: number | null;
 	duration_trend_pct: number | null;
 	calibration_gap: number | null;
+	is_slow_fluency?: boolean;
 	last_attempt_at: string | null;
 	derived_status: TopicStatus;
 }
@@ -169,6 +170,7 @@ export interface TopicFsrsSummary {
 
 export interface RoadmapRecommendation {
 	topic: Topic;
+	document_title?: string | null;
 	mastery: TopicMastery;
 	fsrs: TopicFsrsSummary | null;
 	recommended_mode: StudyModeId;

@@ -1,5 +1,6 @@
 import { computeRetrievability, isDue, type FsrsSchedule } from "./fsrs.ts";
 import { computeDownstreamDependents, topologicalSortTopics } from "./graph.ts";
+import { isSlowFluency } from "./mastery.ts";
 import type {
 	Attempt,
 	BottleneckReport,
@@ -228,6 +229,19 @@ export function recommendStudyMode(input: {
 		};
 	}
 
+	if (isSlowFluency(input.mastery) && input.mastery.overall_score >= 0.65) {
+		if (lastAttempt?.mode_id === "active_recall") {
+			return {
+				mode_id: "practical_transfer",
+				reason: "Accuracy is solid but recall is slow/hesitant: drill rapid application for fluency.",
+			};
+		}
+		return {
+			mode_id: "active_recall",
+			reason: "Accuracy is solid but recall is slow/hesitant: drill crisp retrieval for fluency.",
+		};
+	}
+
 	if (input.fsrs?.is_due && input.mastery.overall_score >= 0.7) {
 		const candidates: StudyModeId[] =
 			input.neighborCount > 0
@@ -267,6 +281,8 @@ export interface RecommendNextInput {
 	attemptsByTopic?: ReadonlyMap<string, ReadonlyArray<Attempt>>;
 	radar: ReadonlyArray<DomainRadarEntry>;
 	domainFilter?: string;
+	documentFilter?: string;
+	documentTitleById?: ReadonlyMap<string, string>;
 	limit?: number;
 	now?: Date;
 	onlyDue?: boolean;
@@ -370,6 +386,9 @@ export function recommendNextTopics(input: RecommendNextInput): {
 	const now = input.now ?? new Date();
 
 	for (const topic of input.topics) {
+		if (input.documentFilter && topic.document_id !== input.documentFilter) {
+			continue;
+		}
 		const domains = domainsByTopic.get(topic.id) ?? [];
 		if (input.domainFilter && !domains.includes(input.domainFilter)) {
 			continue;
@@ -432,6 +451,18 @@ export function recommendNextTopics(input: RecommendNextInput): {
 		if (maxDomainGap > 0.2) {
 			reasons.push("High career radar gap in target domain");
 		}
+		const slowFluency = isSlowFluency(mastery);
+		if (slowFluency) {
+			const parts: string[] = [];
+			if (mastery.avg_duration_ms !== null && mastery.avg_duration_ms >= 30_000) {
+				parts.push(`${Math.round(mastery.avg_duration_ms / 1000)}s avg`);
+			}
+			if (mastery.duration_trend_pct !== null && mastery.duration_trend_pct >= 25) {
+				parts.push(`+${mastery.duration_trend_pct}% slower`);
+			}
+			const detail = parts.join(", ") || "latency spike";
+			reasons.push(`Slow/hesitant recall (${detail}) — practice fluency`);
+		}
 		const isPureContainer = containerTopicIds.has(topic.id) && downstreamCount === 0;
 		if (isPureContainer) {
 			reasons.push("Structural section container (prefer practicing its subtopics first)");
@@ -440,6 +471,7 @@ export function recommendNextTopics(input: RecommendNextInput): {
 		// Unlocked topics and weak root prerequisites outrank blocked topics.
 		const gatePenalty = unlocked ? 0 : -100;
 		const containerPenalty = isPureContainer ? -15 : 0;
+		const fluencyBoost = slowFluency ? 12 : 0;
 		const fsrsAdjustment = fsrs?.is_due
 			? 40 + Math.min(30, fsrs.overdue_days * 5)
 			: fsrs && fsrs.state === 2
@@ -449,6 +481,7 @@ export function recommendNextTopics(input: RecommendNextInput): {
 			(
 				gatePenalty +
 				containerPenalty +
+				fluencyBoost +
 				fsrsAdjustment +
 				downstreamCount * 25 +
 				(1 - mastery.overall_score) * 30 +
@@ -467,6 +500,9 @@ export function recommendNextTopics(input: RecommendNextInput): {
 
 		candidates.push({
 			topic,
+			document_title: topic.document_id
+				? (input.documentTitleById?.get(topic.document_id) ?? null)
+				: null,
 			mastery,
 			fsrs,
 			recommended_mode: modeRec.mode_id,

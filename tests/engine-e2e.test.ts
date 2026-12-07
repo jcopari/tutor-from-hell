@@ -11,6 +11,7 @@ import {
 	extractUnresolvedGaps,
 	generateStudyChallenge,
 	getDiagnosticsReport,
+	getGraphView,
 	ingestBundleIntoStore,
 	resolveExtractorDir,
 	runPythonExtractor,
@@ -964,6 +965,80 @@ test("ingestBundleIntoStore enforces per-chunk topic cap and prompt prioritizes 
 		assert.match(sysPrompt, /at most 2-3 core/i);
 		assert.match(sysPrompt, /homework/i);
 		assert.match(sysPrompt, /prerequisite_of/);
+	} finally {
+		store.close();
+	}
+});
+
+test("getGraphView centralizes bottleneck calculation, domains, document titles, and filters in engine", () => {
+	const store = new TutorStore(":memory:");
+	try {
+		store.upsertDocumentBundle({
+			schema_version: 1,
+			document: {
+				id: "doc_gv_a",
+				title: "OSTEP",
+				file_path: "/tmp/a.md",
+				checksum: "gva",
+				domain_area: "operating_systems",
+				total_pages: 1,
+				extracted_at: "2026-12-07T00:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [],
+		});
+		store.upsertDocumentBundle({
+			schema_version: 1,
+			document: {
+				id: "doc_gv_b",
+				title: "CSAPP",
+				file_path: "/tmp/b.md",
+				checksum: "gvb",
+				domain_area: "computer_architecture",
+				total_pages: 1,
+				extracted_at: "2026-12-07T00:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [],
+		});
+
+		const t1 = store.upsertTopic({ id: "t_gv_1", title: "Root Prereq", document_id: "doc_gv_a" });
+		const t2 = store.upsertTopic({ id: "t_gv_2", title: "Child OS", document_id: "doc_gv_a" });
+		const t3 = store.upsertTopic({ id: "t_gv_3", title: "Arch Cache", document_id: "doc_gv_b" });
+		store.addTopicDomain(t1.id, "operating_systems", 1);
+		store.addTopicDomain(t2.id, "operating_systems", 1);
+		store.addTopicDomain(t3.id, "computer_architecture", 1);
+		store.addRelation({
+			source_topic_id: t1.id,
+			target_topic_id: t2.id,
+			relation_type: "prerequisite_of",
+			status: "approved",
+		});
+		store.addRelation({
+			source_topic_id: t1.id,
+			target_topic_id: t3.id,
+			relation_type: "related_to",
+			status: "suggested",
+		});
+
+		const fullView = getGraphView(store);
+		assert.equal(fullView.documents.length, 2);
+		assert.equal(fullView.nodes.length, 3);
+		assert.equal(fullView.edges.length, 2);
+		const n1 = fullView.nodes.find((n) => n.id === t1.id)!;
+		assert.equal(n1.is_bottleneck, true);
+		assert.equal(n1.downstream_count, 1);
+		assert.equal(n1.document_title, "OSTEP");
+
+		const docAView = getGraphView(store, { docFilter: "doc_gv_a" });
+		assert.equal(docAView.nodes.length, 2);
+		assert.equal(docAView.edges.length, 1);
+
+		const archView = getGraphView(store, { domainFilter: "computer_architecture" });
+		assert.equal(archView.nodes.length, 1);
+		assert.equal(archView.nodes[0]!.document_title, "CSAPP");
 	} finally {
 		store.close();
 	}

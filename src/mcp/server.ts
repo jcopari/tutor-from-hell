@@ -47,6 +47,7 @@ const TOOL_DEFINITIONS = [
 			type: "object",
 			properties: {
 				domain_area: { type: "string", description: "Optional domain filter (e.g. operating_systems)" },
+				document_id: { type: "string", description: "Optional document ID filter" },
 				limit: { type: "number", description: "Maximum number of recommendations (default 5)" },
 			},
 			additionalProperties: false,
@@ -184,8 +185,13 @@ function handleToolCall(store: TutorStore, name: string, args: Record<string, un
 		}
 		case "tfh_get_roadmap": {
 			const domainFilter = typeof args.domain_area === "string" ? args.domain_area : undefined;
+			const documentFilter = typeof args.document_id === "string" ? args.document_id : undefined;
 			const limit = typeof args.limit === "number" ? args.limit : 5;
-			const diag = getDiagnosticsReport(store, { domainFilter, roadmapLimit: limit });
+			const diag = getDiagnosticsReport(store, {
+				domainFilter,
+				documentFilter,
+				roadmapLimit: limit,
+			});
 			return { recommendations: diag.recommendations, bottlenecks: diag.bottlenecks };
 		}
 		case "tfh_list_topics": {

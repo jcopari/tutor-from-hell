@@ -1,12 +1,11 @@
 import {
-	computeDownstreamDependents,
 	createSchedule,
 	formatInterval,
 	preview,
 	summarizeFsrsSchedule,
 	type RelationStatus,
 } from "../core/index.ts";
-import { getDiagnosticsReport } from "../engine/index.ts";
+import { getDiagnosticsReport, getGraphView } from "../engine/index.ts";
 import type { TutorStore } from "../store/sqlite.ts";
 import { computeGraphLayout, computeRadarGeometry } from "./layout.ts";
 import { renderDashboardHtml } from "./ui.ts";
@@ -61,51 +60,14 @@ export function handleApiRequest(
 	if (upperMethod === "GET" && pathname === "/api/graph") {
 		const docFilter = parsedUrl.searchParams.get("doc") || undefined;
 		const domainFilter = parsedUrl.searchParams.get("domain") || undefined;
-		const now = new Date();
-		const documents = store.listDocuments();
-		const topics = store.listTopics({ documentId: docFilter, domainArea: domainFilter });
-		const topicIdSet = new Set(topics.map((t) => t.id));
-		const allDomains = store.listTopicDomains();
-		const domainsByTopic = new Map<string, string[]>();
-		for (const td of allDomains) {
-			const list = domainsByTopic.get(td.topic_id);
-			if (list) list.push(td.domain_area);
-			else domainsByTopic.set(td.topic_id, [td.domain_area]);
-		}
-
-		const masteryByTopic = store.getAllMastery(now);
-		const scheduleByTopic = store.getAllSchedules();
-		const allRelations = store.listRelations();
-		const approvedPrereqs = allRelations.filter(
-			(r) => r.relation_type === "prerequisite_of" && r.status === "approved",
-		);
-		const downstreamMap = computeDownstreamDependents(approvedPrereqs);
-
-		const nodes = topics.map((topic) => {
-			const mastery = masteryByTopic.get(topic.id)!;
-			const sched = scheduleByTopic.get(topic.id);
-			const fsrs = sched ? summarizeFsrsSchedule(sched, now) : null;
-			const downstreamCount = downstreamMap.get(topic.id)?.size ?? 0;
-			return {
-				...topic,
-				domains: domainsByTopic.get(topic.id) ?? [],
-				mastery,
-				fsrs,
-				downstream_count: downstreamCount,
-				is_bottleneck: downstreamCount > 0 && mastery.overall_score < 0.65,
-			};
-		});
-
-		const edges = allRelations.filter(
-			(r) => topicIdSet.has(r.source_topic_id) && topicIdSet.has(r.target_topic_id),
-		);
-		const positions = computeGraphLayout(nodes, edges);
-		const positionedNodes = nodes.map((node) => {
+		const view = getGraphView(store, { docFilter, domainFilter });
+		const positions = computeGraphLayout(view.nodes, view.edges);
+		const positionedNodes = view.nodes.map((node) => {
 			const pos = positions.get(node.id) ?? { x: 0, y: 0 };
 			return { ...node, x: pos.x, y: pos.y };
 		});
 
-		return jsonResponse(200, { documents, nodes: positionedNodes, edges });
+		return jsonResponse(200, { documents: view.documents, nodes: positionedNodes, edges: view.edges });
 	}
 
 	if (upperMethod === "GET" && pathname.startsWith("/api/topics/")) {
@@ -148,11 +110,17 @@ export function handleApiRequest(
 
 	if (upperMethod === "GET" && pathname === "/api/roadmap") {
 		const domainFilter = parsedUrl.searchParams.get("domain") || undefined;
+		const documentFilter = parsedUrl.searchParams.get("doc") || undefined;
 		const dueParam = parsedUrl.searchParams.get("due");
 		const onlyDue = dueParam === "1" || dueParam === "true";
 		const limitParam = Number(parsedUrl.searchParams.get("limit") || "10");
 		const limit = Number.isFinite(limitParam) && limitParam > 0 ? Math.min(50, limitParam) : 10;
-		const diag = getDiagnosticsReport(store, { domainFilter, onlyDue, roadmapLimit: limit });
+		const diag = getDiagnosticsReport(store, {
+			domainFilter,
+			documentFilter,
+			onlyDue,
+			roadmapLimit: limit,
+		});
 		return jsonResponse(200, {
 			recommendations: diag.recommendations,
 			bottlenecks: diag.bottlenecks,

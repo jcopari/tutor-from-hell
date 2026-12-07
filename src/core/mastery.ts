@@ -1,6 +1,25 @@
 import { computeRetrievability, replayScheduleFromAttempts } from "./fsrs.ts";
 import type { Attempt, SelfRating, TopicMastery, TopicStatus } from "./types.ts";
 
+export const SLOW_FLUENCY_AVG_MS = 30_000;
+export const SLOW_FLUENCY_TREND_PCT = 25;
+
+/**
+ * Determine whether a practiced topic shows slow or worsening recall fluency.
+ */
+export function isSlowFluency(
+	mastery: Pick<TopicMastery, "attempt_count" | "avg_duration_ms" | "duration_trend_pct" | "is_slow_fluency">,
+): boolean {
+	if (mastery.attempt_count === 0) return false;
+	if (typeof mastery.is_slow_fluency === "boolean") {
+		return mastery.is_slow_fluency;
+	}
+	return (
+		(mastery.avg_duration_ms !== null && mastery.avg_duration_ms >= SLOW_FLUENCY_AVG_MS) ||
+		(mastery.duration_trend_pct !== null && mastery.duration_trend_pct >= SLOW_FLUENCY_TREND_PCT)
+	);
+}
+
 /**
  * Normalize Anki-style 1..4 self-rating to [0, 1].
  */
@@ -65,6 +84,7 @@ export function computeTopicMastery(
 			avg_duration_ms: null,
 			duration_trend_pct: null,
 			calibration_gap: null,
+			is_slow_fluency: false,
 			last_attempt_at: null,
 			derived_status: "not_started",
 		};
@@ -154,6 +174,10 @@ export function computeTopicMastery(
 				)
 			: null;
 
+	const slowFluencyFlag =
+		(avgDurationMs !== null && avgDurationMs >= SLOW_FLUENCY_AVG_MS) ||
+		(durationTrendPct !== null && durationTrendPct >= SLOW_FLUENCY_TREND_PCT);
+
 	const practicedModes = new Set(sorted.map((a) => a.mode_id));
 	let derivedStatus: TopicStatus = "in_progress";
 	if (
@@ -176,6 +200,7 @@ export function computeTopicMastery(
 		avg_duration_ms: avgDurationMs,
 		duration_trend_pct: durationTrendPct,
 		calibration_gap: calibrationGap,
+		is_slow_fluency: slowFluencyFlag,
 		last_attempt_at: lastAttempt.timestamp,
 		derived_status: derivedStatus,
 	};

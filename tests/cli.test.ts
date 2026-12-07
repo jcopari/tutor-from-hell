@@ -180,7 +180,17 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		const roadmapTextRes = await runCli(["roadmap"], dbPath);
 		assert.equal(roadmapTextRes.code, 0);
 		assert.match(roadmapTextRes.stdout, /Recommended study path/);
+		assert.match(roadmapTextRes.stdout, /\[OSTEP Virtualization\]/);
 		assert.match(roadmapTextRes.stdout, /mode=/);
+
+		const roadmapDocJsonRes = await runCli(["roadmap", "--doc", ingestJson.document_id, "--json"], dbPath);
+		assert.equal(roadmapDocJsonRes.code, 0, roadmapDocJsonRes.stderr);
+		const roadmapDocData = JSON.parse(roadmapDocJsonRes.stdout) as {
+			recommendations: Array<{ topic: { document_id: string | null }; document_title?: string | null }>;
+		};
+		assert.ok(roadmapDocData.recommendations.length >= 1);
+		assert.ok(roadmapDocData.recommendations.every((r) => r.topic.document_id === ingestJson.document_id));
+		assert.equal(roadmapDocData.recommendations[0]!.document_title, "OSTEP Virtualization");
 
 		// roadmap --due --json
 		const dueRoadmapRes = await runCli(["roadmap", "--due", "--json"], dbPath);

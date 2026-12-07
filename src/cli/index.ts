@@ -53,7 +53,7 @@ Usage:
   tfh goals list [--json]
   tfh goals set <domain> <target_0_to_1> [weight] [label]
   tfh goals plan <objective> [--domain <area>] [--target <0..1>] [--weight <n>] [--max-topics <n>] [--model <name>] [--no-think] [--json]
-  tfh roadmap [--domain <area>] [--due] [--limit <n>] [--json]
+  tfh roadmap [--domain <area>] [--doc <id>] [--due] [--limit <n>] [--json]
   tfh study [<topic-id>] [--mode auto|active_recall|self_explanation|interleaving|practical_transfer] [--blind] [--editor] [--delimiter <token>] [--model <name>] [--no-think]
   tfh probe <topic-id> [--plan] [--all] [--max-steps <n>] [--model <name>] [--no-think] [--json]
   tfh stats [--topic <id>] [--json]
@@ -542,6 +542,7 @@ async function main(): Promise<void> {
 				args: rest,
 				options: {
 					domain: { type: "string" },
+					doc: { type: "string" },
 					due: { type: "boolean" },
 					limit: { type: "string" },
 					json: { type: "boolean" },
@@ -549,6 +550,7 @@ async function main(): Promise<void> {
 			});
 			const report = getDiagnosticsReport(store, {
 				domainFilter: values.domain,
+				documentFilter: values.doc,
 				onlyDue: Boolean(values.due),
 				roadmapLimit: values.limit ? Number(values.limit) : 5,
 			});
@@ -580,8 +582,9 @@ async function main(): Promise<void> {
 					const fsrsLabel = rec.fsrs
 						? ` | fsrs=${rec.fsrs.is_due ? "DUE" : rec.fsrs.due_at.slice(0, 10)}`
 						: "";
+					const docTag = rec.document_title ? `[${rec.document_title}] ` : "";
 					console.log(
-						`${idx + 1}. ${rec.topic.title} (${rec.topic.id}) — priority=${rec.priority_score} | mastery=${Math.round(rec.mastery.overall_score * 100)}%${fsrsLabel} | mode=${rec.recommended_mode} | ${rec.unlocked ? "UNLOCKED" : "BLOCKED"}`,
+						`${idx + 1}. ${docTag}${rec.topic.title} (${rec.topic.id}) — priority=${rec.priority_score} | mastery=${Math.round(rec.mastery.overall_score * 100)}%${fsrsLabel} | mode=${rec.recommended_mode} | ${rec.unlocked ? "UNLOCKED" : "BLOCKED"}`,
 					);
 					for (const reason of rec.reasons) {
 						console.log(`   - ${reason}`);

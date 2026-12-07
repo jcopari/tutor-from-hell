@@ -730,3 +730,152 @@ test("recommendNextTopics deprioritizes structural part_of container nodes below
 	assert.equal(res.recommendations[1]!.topic.id, "sec_root");
 	assert.ok(res.recommendations[1]!.reasons.some((r) => /container/i.test(r)));
 });
+
+test("slow/hesitant recall latency triggers fluency flag, roadmap priority boost, fluency study mode, and doc filter", () => {
+	const now = new Date("2026-12-07T12:00:00Z");
+
+	const fastAttempts: Attempt[] = [
+		{
+			id: "fast1",
+			topic_id: "t_fast",
+			mode_id: "self_explanation",
+			timestamp: "2026-12-06T12:00:00Z",
+			duration_ms: 10_000,
+			self_rating: 3,
+			ai_outcome: "success",
+			ai_score: 0.85,
+			ai_feedback: null,
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+		{
+			id: "fast2",
+			topic_id: "t_fast",
+			mode_id: "practical_transfer",
+			timestamp: "2026-12-07T10:00:00Z",
+			duration_ms: 9_000,
+			self_rating: 3,
+			ai_outcome: "success",
+			ai_score: 0.85,
+			ai_feedback: null,
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+	];
+
+	const slowAvgAttempts: Attempt[] = [
+		{
+			...fastAttempts[0]!,
+			id: "slow1",
+			topic_id: "t_slow",
+			duration_ms: 36_000,
+		},
+		{
+			...fastAttempts[1]!,
+			id: "slow2",
+			topic_id: "t_slow",
+			duration_ms: 38_000,
+		},
+	];
+
+	const worseningTrendAttempts: Attempt[] = [
+		{
+			...fastAttempts[0]!,
+			id: "trend1",
+			topic_id: "t_trend",
+			duration_ms: 10_000,
+		},
+		{
+			...fastAttempts[1]!,
+			id: "trend2",
+			topic_id: "t_trend",
+			duration_ms: 15_000, // +50% slower
+		},
+	];
+
+	const mFast = computeTopicMastery("t_fast", fastAttempts, now);
+	const mSlow = computeTopicMastery("t_slow", slowAvgAttempts, now);
+	const mTrend = computeTopicMastery("t_trend", worseningTrendAttempts, now);
+
+	assert.equal(mFast.is_slow_fluency, false);
+	assert.equal(mSlow.is_slow_fluency, true);
+	assert.equal(mTrend.is_slow_fluency, true);
+
+	// recommendStudyMode detects solid accuracy + hesitant recall -> fluency mode
+	const modeSlow = recommendStudyMode({
+		mastery: mSlow,
+		attempts: slowAvgAttempts,
+		neighborCount: 0,
+	});
+	assert.equal(modeSlow.mode_id, "active_recall");
+	assert.match(modeSlow.reason, /slow|hesitant|fluency/i);
+
+	const modeSlowAfterActive = recommendStudyMode({
+		mastery: mSlow,
+		attempts: [
+			{ ...slowAvgAttempts[0]!, mode_id: "practical_transfer" },
+			{ ...slowAvgAttempts[1]!, mode_id: "active_recall" },
+		],
+		neighborCount: 0,
+	});
+	assert.equal(modeSlowAfterActive.mode_id, "practical_transfer");
+	assert.match(modeSlowAfterActive.reason, /fluency/i);
+
+	// recommendNextTopics gives +12 boost & fluency reason, attaches document_title, and filters by documentFilter
+	const topics: Topic[] = [
+		{ id: "t_fast", title: "Fast Topic", canonical_key: "fast-topic", summary: "", document_id: "doc_a", section_ref: null, status: "in_progress", created_at: "2026-12-06T00:00:00Z" },
+		{ id: "t_slow", title: "Slow Topic", canonical_key: "slow-topic", summary: "", document_id: "doc_b", section_ref: null, status: "in_progress", created_at: "2026-12-06T00:00:00Z" },
+	];
+	const topicDomains: TopicDomain[] = [
+		{ topic_id: "t_fast", domain_area: "operating_systems", weight: 1 },
+		{ topic_id: "t_slow", domain_area: "operating_systems", weight: 1 },
+	];
+	const masteryByTopic = new Map([
+		["t_fast", mFast],
+		["t_slow", mSlow],
+	]);
+	const attemptsByTopic = new Map([
+		["t_fast", fastAttempts],
+		["t_slow", slowAvgAttempts],
+	]);
+	const radar = computeSkillRadar(DEFAULT_CAREER_GOALS, topics, topicDomains, masteryByTopic);
+	const docTitles = new Map([
+		["doc_a", "OSTEP Book"],
+		["doc_b", "CSAPP Book"],
+	]);
+
+	const res = recommendNextTopics({
+		topics,
+		topicDomains,
+		relations: [],
+		masteryByTopic,
+		attemptsByTopic,
+		radar,
+		documentTitleById: docTitles,
+		now,
+	});
+
+	const slowRec = res.recommendations.find((r) => r.topic.id === "t_slow")!;
+	const fastRec = res.recommendations.find((r) => r.topic.id === "t_fast")!;
+	assert.equal(res.recommendations[0]!.topic.id, "t_slow");
+	assert.ok(slowRec.priority_score >= fastRec.priority_score + 8);
+	assert.ok(slowRec.reasons.some((r) => /Slow\/hesitant recall/i.test(r)));
+	assert.equal(slowRec.document_title, "CSAPP Book");
+	assert.equal(fastRec.document_title, "OSTEP Book");
+
+	const filtered = recommendNextTopics({
+		topics,
+		topicDomains,
+		relations: [],
+		masteryByTopic,
+		attemptsByTopic,
+		radar,
+		documentFilter: "doc_b",
+		documentTitleById: docTitles,
+		now,
+	});
+	assert.equal(filtered.recommendations.length, 1);
+	assert.equal(filtered.recommendations[0]!.topic.id, "t_slow");
+});
