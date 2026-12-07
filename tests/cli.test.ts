@@ -58,6 +58,7 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		assert.match(helpRes.stdout, /--no-think/);
 		assert.match(helpRes.stdout, /--editor/);
 		assert.match(helpRes.stdout, /--delimiter/);
+		assert.match(helpRes.stdout, /--mode auto\|/);
 
 		const initRes = await runCli(["init"], dbPath);
 		assert.equal(initRes.code, 0);
@@ -162,12 +163,21 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		// roadmap (--json and text)
 		const roadmapJsonRes = await runCli(["roadmap", "--domain", "operating_systems", "--limit", "3", "--json"], dbPath);
 		assert.equal(roadmapJsonRes.code, 0);
-		const roadmapData = JSON.parse(roadmapJsonRes.stdout) as { recommendations: Array<{ topic: { id: string } }> };
+		const roadmapData = JSON.parse(roadmapJsonRes.stdout) as {
+			recommendations: Array<{ topic: { id: string }; recommended_mode: string; recommended_mode_reason: string }>;
+		};
 		assert.ok(roadmapData.recommendations.length >= 1);
+		assert.ok(
+			["active_recall", "self_explanation", "interleaving", "practical_transfer"].includes(
+				roadmapData.recommendations[0]!.recommended_mode,
+			),
+		);
+		assert.ok(roadmapData.recommendations[0]!.recommended_mode_reason.length > 0);
 
 		const roadmapTextRes = await runCli(["roadmap"], dbPath);
 		assert.equal(roadmapTextRes.code, 0);
 		assert.match(roadmapTextRes.stdout, /Recommended study path/);
+		assert.match(roadmapTextRes.stdout, /mode=/);
 
 		// roadmap --due --json
 		const dueRoadmapRes = await runCli(["roadmap", "--due", "--json"], dbPath);
@@ -482,6 +492,7 @@ writeFileSync(p, head + "\\nEditor line 1\\n\\nEditor line 2\\n", "utf-8");
 			"Paragraph one explaining LDE.\n\nParagraph two about trap table.\n.\n3\nGreat session\n",
 		);
 		assert.equal(res1.code, 0, res1.stderr);
+		assert.match(res1.stdout, /Auto-selected mode: active_recall/);
 		assert.match(res1.stdout, /AI Outcome: SUCCESS/);
 		assert.match(res1.stdout, /Next FSRS review:/);
 
@@ -491,6 +502,7 @@ writeFileSync(p, head + "\\nEditor line 1\\n\\nEditor line 2\\n", "utf-8");
 			{ EDITOR: `"${process.execPath}" "${editorScript}"` },
 		);
 		assert.equal(res2.code, 0, res2.stderr);
+		assert.match(res2.stdout, /Auto-selected mode: practical_transfer/);
 		assert.match(res2.stdout, /AI Outcome: SUCCESS/);
 
 		const checkStore = new TutorStore(dbPath);

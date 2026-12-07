@@ -11,6 +11,7 @@ import {
 	normalizeTopicTitle,
 	rate,
 	recommendNextTopics,
+	recommendStudyMode,
 	replayScheduleFromAttempts,
 	summarizeFsrsSchedule,
 	topologicalSortTopics,
@@ -511,4 +512,125 @@ test("computeTopicMastery links retention_score to FSRS stability instead of fix
 	const summary = summarizeFsrsSchedule(sched, now);
 	assert.ok(typeof summary.retrievability === "number");
 	assert.ok(summary.retrievability >= 0 && summary.retrievability <= 1);
+});
+
+test("recommendStudyMode adapts across untried, overconfident/failed, comprehension-only, transfer-only, and FSRS due states", () => {
+	const mkMastery = (overrides: Partial<ReturnType<typeof computeTopicMastery>> = {}) => ({
+		...computeTopicMastery("t_mode", []),
+		...overrides,
+	});
+	const mkAtt = (
+		id: string,
+		mode_id: Attempt["mode_id"],
+		ai_outcome: Attempt["ai_outcome"],
+		self_rating: Attempt["self_rating"] = 3,
+	): Attempt => ({
+		id,
+		topic_id: "t_mode",
+		mode_id,
+		timestamp: "2026-12-06T12:00:00Z",
+		duration_ms: 10_000,
+		self_rating,
+		ai_outcome,
+		ai_score: ai_outcome === "success" ? 0.9 : ai_outcome === "partial" ? 0.5 : 0.2,
+		ai_feedback: null,
+		prompt_text: null,
+		user_response: null,
+		notes: null,
+	});
+
+	assert.equal(
+		recommendStudyMode({ mastery: mkMastery({ attempt_count: 0 }), attempts: [], neighborCount: 0 }).mode_id,
+		"active_recall",
+	);
+
+	assert.equal(
+		recommendStudyMode({
+			mastery: mkMastery({ attempt_count: 1, calibration_gap: 0.45 }),
+			attempts: [mkAtt("a1", "active_recall", "partial", 4)],
+			neighborCount: 2,
+		}).mode_id,
+		"self_explanation",
+	);
+
+	assert.equal(
+		recommendStudyMode({
+			mastery: mkMastery({ attempt_count: 1, calibration_gap: 0.1 }),
+			attempts: [mkAtt("a1", "self_explanation", "fail", 1)],
+			neighborCount: 2,
+		}).mode_id,
+		"active_recall",
+	);
+
+	assert.equal(
+		recommendStudyMode({
+			mastery: mkMastery({ attempt_count: 1, comprehension_score: 0.85, transfer_score: 0 }),
+			attempts: [mkAtt("a1", "active_recall", "success", 3)],
+			neighborCount: 2,
+		}).mode_id,
+		"interleaving",
+	);
+
+	assert.equal(
+		recommendStudyMode({
+			mastery: mkMastery({ attempt_count: 1, comprehension_score: 0.85, transfer_score: 0 }),
+			attempts: [mkAtt("a1", "active_recall", "success", 3)],
+			neighborCount: 0,
+		}).mode_id,
+		"practical_transfer",
+	);
+
+	assert.equal(
+		recommendStudyMode({
+			mastery: mkMastery({ attempt_count: 1, transfer_score: 0.85, comprehension_score: 0 }),
+			attempts: [mkAtt("a1", "practical_transfer", "success", 3)],
+			neighborCount: 0,
+		}).mode_id,
+		"self_explanation",
+	);
+
+	const dueHigh = recommendStudyMode({
+		mastery: mkMastery({
+			attempt_count: 3,
+			comprehension_score: 0.85,
+			transfer_score: 0.8,
+			overall_score: 0.82,
+		}),
+		attempts: [
+			mkAtt("a1", "active_recall", "success", 4),
+			mkAtt("a2", "practical_transfer", "success", 4),
+			mkAtt("a3", "active_recall", "success", 4),
+		],
+		neighborCount: 2,
+		fsrs: {
+			state: 2,
+			due_at: "2026-12-06T00:00:00Z",
+			is_due: true,
+			overdue_days: 1,
+			scheduled_days: 5,
+			reps: 3,
+			lapses: 0,
+			stability: 5,
+			difficulty: 4,
+			retrievability: 0.85,
+		},
+	});
+	assert.notEqual(dueHigh.mode_id, "active_recall");
+
+	// recommendNextTopics should populate recommended_mode and recommended_mode_reason
+	const radar = computeSkillRadar(
+		DEFAULT_CAREER_GOALS,
+		[{ id: "t_mode", title: "Page Tables", canonical_key: "page-tables", summary: "", document_id: null, section_ref: null, status: "not_started", created_at: "2026-12-06T00:00:00Z" }],
+		[{ topic_id: "t_mode", domain_area: "operating_systems", weight: 1 }],
+		new Map(),
+	);
+	const recRes = recommendNextTopics({
+		topics: [{ id: "t_mode", title: "Page Tables", canonical_key: "page-tables", summary: "", document_id: null, section_ref: null, status: "not_started", created_at: "2026-12-06T00:00:00Z" }],
+		topicDomains: [{ topic_id: "t_mode", domain_area: "operating_systems", weight: 1 }],
+		relations: [],
+		masteryByTopic: new Map(),
+		radar,
+	});
+	assert.equal(recRes.recommendations[0]!.recommended_mode, "active_recall");
+	assert.ok(recRes.recommendations[0]!.recommended_mode_reason.length > 0);
 });

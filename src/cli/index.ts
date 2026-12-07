@@ -4,10 +4,14 @@ import { parseArgs } from "node:util";
 import { exportForLearnHarness, importLearnHarnessGraph } from "../bridge/learnharness.ts";
 import { createLineReader, openExternalEditor, readMultilineAnswer } from "./input.ts";
 import {
+	computeTopicMastery,
+	countStudyNeighbors,
 	createSchedule,
 	DEFAULT_STUDY_MODES,
 	formatInterval,
 	preview,
+	recommendStudyMode,
+	summarizeFsrsSchedule,
 	type RelationStatus,
 	type RelationType,
 	type SelfRating,
@@ -45,7 +49,7 @@ Usage:
   tfh goals list [--json]
   tfh goals set <domain> <target_0_to_1> [weight] [label]
   tfh roadmap [--domain <area>] [--due] [--limit <n>] [--json]
-  tfh study [<topic-id>] [--mode active_recall|self_explanation|interleaving|practical_transfer] [--editor] [--delimiter <token>] [--model <name>] [--no-think]
+  tfh study [<topic-id>] [--mode auto|active_recall|self_explanation|interleaving|practical_transfer] [--editor] [--delimiter <token>] [--model <name>] [--no-think]
   tfh stats [--topic <id>] [--json]
   tfh export-learnharness --out <dir> [--doc <id>] [--json]
   tfh import-learnharness <lh-data-dir> --domain <area> [--json]
@@ -522,7 +526,7 @@ async function main(): Promise<void> {
 						? ` | fsrs=${rec.fsrs.is_due ? "DUE" : rec.fsrs.due_at.slice(0, 10)}`
 						: "";
 					console.log(
-						`${idx + 1}. ${rec.topic.title} (${rec.topic.id}) — priority=${rec.priority_score} | mastery=${Math.round(rec.mastery.overall_score * 100)}%${fsrsLabel} | ${rec.unlocked ? "UNLOCKED" : "BLOCKED"}`,
+						`${idx + 1}. ${rec.topic.title} (${rec.topic.id}) — priority=${rec.priority_score} | mastery=${Math.round(rec.mastery.overall_score * 100)}%${fsrsLabel} | mode=${rec.recommended_mode} | ${rec.unlocked ? "UNLOCKED" : "BLOCKED"}`,
 					);
 					for (const reason of rec.reasons) {
 						console.log(`   - ${reason}`);
@@ -545,10 +549,10 @@ async function main(): Promise<void> {
 					delimiter: { type: "string" },
 				},
 			});
-			const modeRaw = values.mode || "active_recall";
-			if (!isValidMode(modeRaw)) {
+			const modeRaw = values.mode || "auto";
+			if (modeRaw !== "auto" && !isValidMode(modeRaw)) {
 				throw new Error(
-					`Invalid mode '${modeRaw}'. Choose: ${DEFAULT_STUDY_MODES.map((m) => m.id).join(", ")}`,
+					`Invalid mode '${modeRaw}'. Choose: auto, ${DEFAULT_STUDY_MODES.map((m) => m.id).join(", ")}`,
 				);
 			}
 
@@ -562,12 +566,31 @@ async function main(): Promise<void> {
 				topicId = top.topic.id;
 			}
 
+			let selectedMode: StudyModeId;
+			if (modeRaw === "auto") {
+				const topicAttempts = store.listAttempts({ topicId });
+				const mastery = computeTopicMastery(topicId, topicAttempts);
+				const sched = store.getAllSchedules().get(topicId);
+				const fsrs = sched ? summarizeFsrsSchedule(sched) : null;
+				const neighborCount = countStudyNeighbors(store.listRelations({ topicId })).get(topicId) ?? 0;
+				const rec = recommendStudyMode({
+					mastery,
+					attempts: topicAttempts,
+					neighborCount,
+					fsrs,
+				});
+				selectedMode = rec.mode_id;
+				console.log(`Auto-selected mode: ${rec.mode_id} (${rec.reason})`);
+			} else {
+				selectedMode = modeRaw;
+			}
+
 			const llm = createProviderFromEnv({
 				provider: values.provider,
 				model: values.model,
 				think: values["no-think"] ? false : undefined,
 			});
-			const challenge = await generateStudyChallenge(store, llm, topicId, modeRaw);
+			const challenge = await generateStudyChallenge(store, llm, topicId, selectedMode);
 
 			console.log(`\n=== Study Session: ${challenge.topic.title} [${challenge.mode_id}] ===`);
 			if (challenge.context_refs.length > 0) {

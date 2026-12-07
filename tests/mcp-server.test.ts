@@ -164,10 +164,22 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 		});
 		const ctxParsed = JSON.parse(
 			(ctxRes.result as { content: Array<{ text: string }> }).content[0]!.text,
-		) as { topic: { id: string }; domains: Array<{ domain_area: string }>; fsrs: { is_due: boolean } | null };
+		) as {
+			topic: { id: string };
+			domains: Array<{ domain_area: string }>;
+			fsrs: { is_due: boolean } | null;
+			recommended_mode: string;
+			recommended_mode_reason: string;
+		};
 		assert.equal(ctxParsed.topic.id, "top_ostep_lde");
 		assert.equal(ctxParsed.domains[0]!.domain_area, "operating_systems");
 		assert.equal(ctxParsed.fsrs?.is_due, true);
+		assert.ok(
+			["active_recall", "self_explanation", "interleaving", "practical_transfer"].includes(
+				ctxParsed.recommended_mode,
+			),
+		);
+		assert.ok(ctxParsed.recommended_mode_reason.length > 0);
 
 		const dueRes = await rpc(13, "tools/call", {
 			name: "tfh_get_due_reviews",

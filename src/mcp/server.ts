@@ -2,9 +2,12 @@
 import { createInterface } from "node:readline";
 import { stdin, stdout, stderr } from "node:process";
 import {
+	computeTopicMastery,
+	countStudyNeighbors,
 	createSchedule,
 	formatInterval,
 	preview,
+	recommendStudyMode,
 	summarizeFsrsSchedule,
 	type AiOutcome,
 	type RelationStatus,
@@ -177,15 +180,28 @@ function handleToolCall(store: TutorStore, name: string, args: Record<string, un
 			if (!topic) {
 				throw new Error(`Topic not found: ${topicId}`);
 			}
+			const topicAttempts = store.listAttempts({ topicId });
+			const topicRelations = store.listRelations({ topicId });
 			const sched = store.getAllSchedules().get(topicId);
+			const fsrs = sched ? summarizeFsrsSchedule(sched) : null;
+			const mastery = store.getAllMastery().get(topicId) ?? computeTopicMastery(topicId, topicAttempts);
+			const neighborCount = countStudyNeighbors(topicRelations).get(topicId) ?? 0;
+			const modeRec = recommendStudyMode({
+				mastery,
+				attempts: topicAttempts,
+				neighborCount,
+				fsrs,
+			});
 			return {
 				topic,
 				domains: store.listTopicDomains(topicId),
 				chunks: store.getChunksForTopic(topicId),
-				relations: store.listRelations({ topicId }),
-				mastery: store.getAllMastery().get(topicId) ?? null,
-				fsrs: sched ? summarizeFsrsSchedule(sched) : null,
-				recent_attempts: store.listAttempts({ topicId }).slice(-10),
+				relations: topicRelations,
+				mastery,
+				fsrs,
+				recommended_mode: modeRec.mode_id,
+				recommended_mode_reason: modeRec.reason,
+				recent_attempts: topicAttempts.slice(-10),
 			};
 		}
 		case "tfh_record_attempt": {

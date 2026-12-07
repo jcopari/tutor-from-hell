@@ -169,6 +169,8 @@ export interface RoadmapRecommendation {
 	topic: Topic;
 	mastery: TopicMastery;
 	fsrs: TopicFsrsSummary | null;
+	recommended_mode: StudyModeId;
+	recommended_mode_reason: string;
 	priority_score: number;
 	unlocked: boolean;
 	blocking_prerequisites: string[];
