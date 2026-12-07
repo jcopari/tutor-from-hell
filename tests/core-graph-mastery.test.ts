@@ -701,3 +701,32 @@ test("wouldCreateRelationCycle guards part_of cycles and findCrossBookCandidates
 		false,
 	);
 });
+
+test("recommendNextTopics deprioritizes structural part_of container nodes below atomic child topics", () => {
+	const topics: Topic[] = [
+		{ id: "sec_root", title: "Ch 19 - TLBs", canonical_key: "ch-19-tlbs", summary: "Chapter container", document_id: "d1", section_ref: "Ch 19", status: "not_started", created_at: "2026-12-06T00:00:00Z" },
+		{ id: "child_hit", title: "TLB Hit", canonical_key: "tlb-hit", summary: "Fast hit path", document_id: "d1", section_ref: "Ch 19", status: "not_started", created_at: "2026-12-06T00:00:01Z" },
+	];
+	const topicDomains: TopicDomain[] = [
+		{ topic_id: "sec_root", domain_area: "operating_systems", weight: 1 },
+		{ topic_id: "child_hit", domain_area: "operating_systems", weight: 1 },
+	];
+	const relations: TopicRelation[] = [
+		{
+			id: "r_part",
+			source_topic_id: "child_hit",
+			target_topic_id: "sec_root",
+			relation_type: "part_of",
+			status: "approved",
+			confidence: 1,
+			evidence_chunk_id: null,
+			rationale: null,
+			created_at: "2026-12-06T00:00:00Z",
+		},
+	];
+	const radar = computeSkillRadar(DEFAULT_CAREER_GOALS, topics, topicDomains, new Map());
+	const res = recommendNextTopics({ topics, topicDomains, relations, masteryByTopic: new Map(), radar });
+	assert.equal(res.recommendations[0]!.topic.id, "child_hit");
+	assert.equal(res.recommendations[1]!.topic.id, "sec_root");
+	assert.ok(res.recommendations[1]!.reasons.some((r) => /container/i.test(r)));
+});

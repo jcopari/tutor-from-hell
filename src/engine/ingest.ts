@@ -226,13 +226,24 @@ export async function ingestBundleIntoStore(
 					chunk,
 					digest: [...digestMap.values()],
 				}),
+				{
+					validateJson: (parsed) =>
+						typeof parsed === "object" &&
+						parsed !== null &&
+						(Array.isArray((parsed as LlmChunkExtractionPayload).topics) ||
+							Array.isArray((parsed as LlmChunkExtractionPayload).relations))
+							? null
+							: 'Expected JSON object with "topics" and/or "relations" arrays.',
+				},
 			);
 
 			const sectionTopic = sectionTopicByRef.get(chunk.section_ref || doc.title) ?? rootTopic;
 			const localKeyToId = new Map<string, string>();
+			const validRawTopics = (Array.isArray(extracted.topics) ? extracted.topics : [])
+				.filter((t): t is LlmExtractedTopic => Boolean(t && typeof t.title === "string" && t.title.trim()))
+				.slice(0, 4);
 
-			for (const rawTopic of Array.isArray(extracted.topics) ? extracted.topics : []) {
-				if (!rawTopic || typeof rawTopic.title !== "string" || !rawTopic.title.trim()) continue;
+			for (const rawTopic of validRawTopics) {
 				const normalizedTitle = normalizeTopicTitle(rawTopic.title);
 				const rawKey =
 					typeof rawTopic.canonical_key === "string" && rawTopic.canonical_key.trim()

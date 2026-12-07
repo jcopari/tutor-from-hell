@@ -910,3 +910,61 @@ test("suggestCrossBookLinks repairs misaligned JSON schema, resolves canonical k
 		store.close();
 	}
 });
+
+test("ingestBundleIntoStore enforces per-chunk topic cap and prompt prioritizes coarse concepts + prerequisite_of edges", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const bundle = {
+			schema_version: 1,
+			document: {
+				id: "doc_cap",
+				title: "OSTEP TLB",
+				file_path: "/tmp/tlb.md",
+				checksum: "cap1",
+				domain_area: "operating_systems",
+				total_pages: 1,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{
+					id: "c0",
+					chunk_index: 0,
+					section_ref: "TLB Bits",
+					heading_path: ["TLB Bits"],
+					page_start: 1,
+					page_end: 1,
+					content: "MIPS TLB entries contain VPN, PFN, ASID, Global, Dirty, and Valid bits.",
+					char_count: 72,
+					token_estimate: 18,
+				},
+			],
+		};
+		const llm = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					topics: [
+						{ title: "Topic One", canonical_key: "topic-one", summary: "First" },
+						{ title: "Topic Two", canonical_key: "topic-two", summary: "Second" },
+						{ title: "Topic Three", canonical_key: "topic-three", summary: "Third" },
+						{ title: "Topic Four", canonical_key: "topic-four", summary: "Fourth" },
+						{ title: "Topic Five Too Noisy", canonical_key: "topic-five", summary: "Fifth" },
+						{ title: "Topic Six Too Noisy", canonical_key: "topic-six", summary: "Sixth" },
+					],
+					relations: [],
+				}),
+			],
+		});
+
+		const report = await ingestBundleIntoStore(store, bundle, llm);
+		assert.equal(report.topics_created, 4);
+		assert.equal(store.findTopicByCanonicalKey("doc_cap", "topic-five"), null);
+		const sysPrompt = llm.calls[0]!.messages[0]!.content;
+		assert.match(sysPrompt, /at most 2-3 core/i);
+		assert.match(sysPrompt, /homework/i);
+		assert.match(sysPrompt, /prerequisite_of/);
+	} finally {
+		store.close();
+	}
+});

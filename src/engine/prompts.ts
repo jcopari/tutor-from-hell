@@ -27,13 +27,14 @@ export function buildChunkExtractionMessages(params: {
 			content:
 				"You are a precision technical curriculum architect building a knowledge graph from a textbook chunk.\n" +
 				"Rules:\n" +
-				"1. Extract ONLY genuinely study-worthy technical concepts (mechanisms, invariants, algorithms, abstractions) — never trivial nouns or meta-commentary.\n" +
-				"2. title MUST be human-readable Title Case (e.g. 'Limited Direct Execution', never snake_case like 'limited_direct_execution').\n" +
-				"3. Reuse an existing canonical_key from THE GRAPH SO FAR whenever a concept already exists, instead of inventing a synonym.\n" +
-				"3. Every topic and relation MUST be grounded in the provided chunk text.\n" +
-				"4. Use relation_type strictly from: prerequisite_of, part_of, related_to, contrasts_with, deepens.\n" +
-				"5. In prerequisite_of, source_key is a prerequisite of target_key (source must be understood before target).\n" +
-				"6. Return valid JSON ONLY matching:\n" +
+				"1. Extract at most 2-3 core study-worthy technical concepts per chunk (mechanisms, invariants, algorithms, abstractions). Fold individual struct/register bit fields, minor variations, and specific code/simulator flags into the parent concept's summary rather than creating separate topics.\n" +
+				"2. Return { \"topics\": [], \"relations\": [] } if the chunk is purely homework exercises, CLI simulator usage, bibliographic notes, or summary boilerplate.\n" +
+				"3. title MUST be human-readable Title Case (e.g. 'Limited Direct Execution', never snake_case like 'limited_direct_execution').\n" +
+				"4. Reuse an existing canonical_key from THE GRAPH SO FAR whenever a concept (or close synonym like 'TLB Miss' vs 'Handling TLB Misses') already exists.\n" +
+				"5. Every topic and relation MUST be grounded in the provided chunk text.\n" +
+				"6. Prefer directional edges (`prerequisite_of`, `deepens`, `contrasts_with`) over generic `related_to`. Whenever a concept in THE GRAPH SO FAR or earlier in this chunk must be understood first, emit `prerequisite_of` (`source_key` -> `target_key`).\n" +
+				"7. Valid relation_type values: prerequisite_of, part_of, related_to, contrasts_with, deepens. Never make a chapter or book title a `part_of` source.\n" +
+				"8. Return valid JSON ONLY matching:\n" +
 				'{\n  "topics": [{ "title": string, "canonical_key": string, "summary": string, "domains": string[] }],\n' +
 				'  "relations": [{ "source_key": string, "target_key": string, "relation_type": string, "confidence": number, "rationale": string }]\n}',
 		},

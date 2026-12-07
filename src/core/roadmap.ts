@@ -315,6 +315,12 @@ export function recommendNextTopics(input: RecommendNextInput): {
 
 	const downstreamMap = computeDownstreamDependents(approvedPrereqs);
 	const neighborCountByTopic = countStudyNeighbors(input.relations);
+	const containerTopicIds = new Set<string>();
+	for (const rel of input.relations) {
+		if (rel.relation_type === "part_of" && rel.status === "approved" && rel.source_topic_id !== rel.target_topic_id) {
+			containerTopicIds.add(rel.target_topic_id);
+		}
+	}
 	const topoOrder = topologicalSortTopics(
 		input.topics.map((t) => t.id),
 		approvedPrereqs,
@@ -426,9 +432,14 @@ export function recommendNextTopics(input: RecommendNextInput): {
 		if (maxDomainGap > 0.2) {
 			reasons.push("High career radar gap in target domain");
 		}
+		const isPureContainer = containerTopicIds.has(topic.id) && downstreamCount === 0;
+		if (isPureContainer) {
+			reasons.push("Structural section container (prefer practicing its subtopics first)");
+		}
 
 		// Unlocked topics and weak root prerequisites outrank blocked topics.
 		const gatePenalty = unlocked ? 0 : -100;
+		const containerPenalty = isPureContainer ? -15 : 0;
 		const fsrsAdjustment = fsrs?.is_due
 			? 40 + Math.min(30, fsrs.overdue_days * 5)
 			: fsrs && fsrs.state === 2
@@ -437,6 +448,7 @@ export function recommendNextTopics(input: RecommendNextInput): {
 		const priorityScore = Number(
 			(
 				gatePenalty +
+				containerPenalty +
 				fsrsAdjustment +
 				downstreamCount * 25 +
 				(1 - mastery.overall_score) * 30 +
