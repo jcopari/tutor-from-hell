@@ -22,7 +22,9 @@ npm run tfh -- health
 ```sh
 # 1. Ingest a PDF chapter (or page range, skipping Contents/Preface) into SQLite using Ollama
 # Pass --no-think (or TFH_NO_THINK=1) to disable reasoning tokens on local reasoning models (e.g. qwen3)
+# Add --resume when continuing a large book chunk-by-chunk (shows live [i/N] progress on stderr)
 npm run tfh -- ingest ./ostep.pdf --domain operating_systems --pages 22-41 --skip-front-matter --no-think --title "OSTEP Cap 1"
+npm run tfh -- ingest ./ostep.pdf --domain operating_systems --resume --no-think
 
 # (Optional) Skeleton-only ingestion without LLM calls:
 npm run tfh -- ingest ./ostep-cpu-mechanisms.pdf --domain operating_systems --no-llm
@@ -30,17 +32,23 @@ npm run tfh -- ingest ./ostep-cpu-mechanisms.pdf --domain operating_systems --no
 # (Optional) Generate a starter roadmap for ANY goal before ingesting books:
 npm run tfh -- goals plan "Master Compiler Design" --no-think
 
-# 2. See what to study next (topological prerequisites + gaps + FSRS-6 due reviews)
+# 2. See what to study next (topological prerequisites + gaps + hesitant recall fluency + FSRS-6 due reviews)
 npm run tfh -- roadmap
+npm run tfh -- roadmap --doc <doc_id>
 npm run tfh -- roadmap --due
 
 # (Optional) Probe prerequisite readiness before tackling an advanced topic:
 npm run tfh -- probe <topic_id>
 
-# 3. Run an interactive multi-line study session (adaptive --mode auto by default; --blind hides topic/source upfront; submit with '.' / 'END' / --delimiter, or --editor / '/edit')
-#    Captures pre-feedback confidence, evidence-gates FSRS-6 scheduling, links retention to FSRS retrievability, and targets unresolved missing_concepts.
+# (Optional) Guided one-step-at-a-time teacher with immediate confusion repair & /ask side-chat:
+npm run tfh -- teach <topic_id>
+npm run tfh -- teach <topic_id> --plan
+
+# 3. Run an interactive multi-line study session (adaptive --mode auto by default; --blind hides topic/source upfront;
+#    supports mid-answer '/ask <question>' side-chat, '.' / 'END' / --delimiter, --editor / '/edit', or runnable --code exercises)
 npm run tfh -- study
 npm run tfh -- study --blind --mode practical_transfer --editor
+npm run tfh -- study <topic_id> --code --lang c --editor
 
 # 4. Inspect Career Skill Radar, bottlenecks, mode failure rates, and calibration alerts
 npm run tfh -- stats
@@ -62,11 +70,15 @@ npm run tfh -- graph approve-link --all
 # Or add an explicit cross-book edge directly
 npm run tfh -- graph add-link <source_topic_id> <target_topic_id> --type deepens --rationale "Hardware PTE walk"
 
-# Export study notes as Markdown for LearnHarness
+# Export study notes as Markdown for LearnHarness, or Anki/JSON flashcards targeting weak gaps
 npm run tfh -- export-learnharness --out ./lh-export
+npm run tfh -- export-flashcards --out ./cards.tsv --format anki-tsv --weak-only
 
-# Read-only import from LearnHarness data folder
+# Read-only import from LearnHarness data folder (merges matching topic aliases)
 npm run tfh -- import-learnharness ~/.config/LearnHarness/data --domain operating_systems
+
+# Customize tutor prompts globally (.tfh/prompts/shared.md) or per role (.tfh/prompts/<role>.md)
+npm run tfh -- prompts list
 ```
 
 ## Antigravity / Cursor MCP Integration

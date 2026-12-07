@@ -56,6 +56,7 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		assert.match(helpRes.stdout, /Usage:/);
 		assert.match(helpRes.stdout, /tfh serve/);
 		assert.match(helpRes.stdout, /tfh teach/);
+		assert.match(helpRes.stdout, /--code/);
 		assert.match(helpRes.stdout, /tfh prompts list/);
 		assert.match(helpRes.stdout, /tfh export-flashcards/);
 		assert.match(helpRes.stdout, /--no-think/);
@@ -497,10 +498,17 @@ writeFileSync(p, head + "\\nEditor line 1\\n\\nEditor line 2\\n", "utf-8");
 						feedback: "Clear explanation.",
 						reference_answer: "Boot-time kernel initialization.",
 					})
-				: JSON.stringify({
-						prompt: "Explain LDE trap table.",
-						expected_points: ["kernel boot init"],
-					});
+				: joined.includes("Coding Language:")
+					? JSON.stringify({
+							prompt: "Write a JS helper is_kernel_mode(cpl) returning true when CPL === 0.",
+							starter_code: "function is_kernel_mode(cpl) {\n  return false;\n}",
+							test_harness: "if (is_kernel_mode(0) !== true || is_kernel_mode(3) !== false) process.exit(1); console.log('TESTS_OK');",
+							expected_points: ["CPL 0 check"],
+						})
+					: JSON.stringify({
+							prompt: "Explain LDE trap table.",
+							expected_points: ["kernel boot init"],
+						});
 		res.writeHead(200, { "content-type": "application/json" });
 		res.end(JSON.stringify({ choices: [{ message: { content } }] }));
 	});
@@ -586,6 +594,18 @@ writeFileSync(p, head + "\\nEditor line 1\\n\\nEditor line 2\\n", "utf-8");
 			const afterAskAttempts = checkStore.listAttempts({ topicId: topic.id });
 			assert.equal(afterAskAttempts.length, 4);
 			assert.equal(afterAskAttempts[3]!.user_response, "User answer about trap table.");
+
+			// Executable coding challenge --code --lang js
+			const resCode = await runStudyWithInput(
+				["study", topic.id, "--code", "--lang", "js", "--provider", "openai-compat", "--model", "mock-m"],
+				"function is_kernel_mode(cpl) { return cpl === 0; }\n.\n4\n4\nPassed automated tests\n",
+			);
+			assert.equal(resCode.code, 0, resCode.stderr);
+			assert.match(resCode.stdout, /Automated Tests \(js\): PASSED/);
+			assert.match(resCode.stdout, /TESTS_OK/);
+			const afterCodeAttempts = checkStore.listAttempts({ topicId: topic.id });
+			assert.equal(afterCodeAttempts.length, 5);
+			assert.equal(afterCodeAttempts[4]!.mode_id, "practical_transfer");
 		} finally {
 			checkStore.close();
 		}

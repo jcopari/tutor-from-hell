@@ -33,3 +33,13 @@
 1. `feat(study,mastery): capture pre-feedback confidence and add blind practice mode (--blind)`
 2. `feat(engine,cli,mcp): add DAG prerequisite diagnostic probe (tfh probe)`
 3. `feat(engine,cli): add goal-to-curriculum roadmap generator (tfh goals plan)`
+
+## Slice 7 — Engine Fluency, Scale, Extractor Subsections & Thin-Consumer Hygiene (Done)
+1. `feat(core,engine): integrate hesitant-recall latency into mastery/roadmap and move graph view to engine`
+2. `feat(extractor,ingest,cli): detect numbered subsections, add resumable ingest with progress, and enrich cross-book/CLI evidence`
+3. `refactor(cli): extract graph and study command handlers to keep CLI modular`
+
+## Slice 8 — Guided Teacher, Customization, Bridge Richness & Coding Challenges (Done)
+1. `feat(engine,cli): add guided step-by-step teacher (tfh teach) and /ask side-chat in study`
+2. `feat(prompts,bridge): add user prompt overrides (.tfh/prompts/), LearnHarness aliases merge, and Anki/Flashcard export`
+3. `feat(study,cli): add executable coding challenges (tfh study --code)`

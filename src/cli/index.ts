@@ -37,7 +37,7 @@ Usage:
   tfh goals set <domain> <target_0_to_1> [weight] [label]
   tfh goals plan <objective> [--domain <area>] [--target <0..1>] [--weight <n>] [--max-topics <n>] [--model <name>] [--no-think] [--json]
   tfh roadmap [--domain <area>] [--doc <id>] [--due] [--limit <n>] [--json]
-  tfh study [<topic-id>] [--mode auto|active_recall|self_explanation|interleaving|practical_transfer] [--blind] [--editor] [--delimiter <token>] [--model <name>] [--no-think]
+  tfh study [<topic-id>] [--mode auto|active_recall|self_explanation|interleaving|practical_transfer] [--blind] [--code] [--lang js|py|c] [--editor] [--delimiter <token>] [--model <name>] [--no-think]
   tfh teach [<topic-id>] [--steps <n>] [--plan] [--model <name>] [--no-think] [--json]
   tfh probe <topic-id> [--plan] [--all] [--max-steps <n>] [--model <name>] [--no-think] [--json]
   tfh stats [--topic <id>] [--json]

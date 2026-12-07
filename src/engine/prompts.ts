@@ -425,3 +425,55 @@ export function buildTeachCheckMessages(params: {
 		},
 	];
 }
+
+export function buildCodingChallengeMessages(params: {
+	topic: Topic;
+	language: "js" | "py" | "c";
+	chunks: ReadonlyArray<Chunk>;
+	unresolvedGaps?: ReadonlyArray<string>;
+}): ChatMessage[] {
+	const chunkBlock =
+		params.chunks.length > 0
+			? params.chunks
+					.slice(0, 3)
+					.map((c) => `[${c.section_ref}, pp. ${c.page_start}-${c.page_end}]\n${c.content}`)
+					.join("\n\n---\n\n")
+			: "(No source chunks linked yet; rely on topic title and summary.)";
+
+	const gapBlock =
+		params.unresolvedGaps && params.unresolvedGaps.length > 0
+			? `Unresolved Missing Concepts to Target:\n${params.unresolvedGaps.map((g) => `- ${g}`).join("\n")}\n\n`
+			: "";
+
+	const langLabel =
+		params.language === "js"
+			? "JavaScript (Node.js ES module, standard library only)"
+			: params.language === "py"
+				? "Python 3 (standard library only)"
+				: "C11 (gcc, standard headers only, put helper function(s) in starter_code and `int main(void)` in test_harness)";
+
+	return [
+		{
+			role: "system",
+			content: applyPromptOverride(
+				"You are a systems & CS coding tutor creating a self-contained runnable programming exercise.\n" +
+					"Rules:\n" +
+					"1. `starter_code` provides the function/class signature stub the learner must implement (plus any needed `#include`/imports for C/Python).\n" +
+					"2. `test_harness` is appended AFTER the learner's code in one file and MUST exit with non-zero code (or throw/assert) on wrong behavior and print concise diagnostics on pass/fail.\n" +
+					"3. Keep `test_harness` 100% offline with zero external packages.\n" +
+					"4. Return valid JSON ONLY matching:\n" +
+					'{\n  "prompt": string,\n  "starter_code": string,\n  "test_harness": string,\n  "expected_points": string[]\n}',
+				"code",
+			),
+		},
+		{
+			role: "user",
+			content:
+				`Target Topic: ${params.topic.title}\n` +
+				`Summary: ${params.topic.summary || "(none)"}\n` +
+				`Coding Language: ${langLabel}\n\n` +
+				gapBlock +
+				`Source Textbook Evidence:\n${chunkBlock}`,
+		},
+	];
+}

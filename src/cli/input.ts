@@ -157,22 +157,26 @@ export interface OpenEditorOptions {
 	editor?: string;
 	headerLines?: ReadonlyArray<string>;
 	initialText?: string;
+	commentPrefix?: string;
+	filename?: string;
 }
 
 /**
- * Launch $VISUAL / $EDITOR on a temporary Markdown buffer and strip leading `#` comment lines.
+ * Launch $VISUAL / $EDITOR on a temporary buffer and strip leading commentPrefix lines.
  */
 export function openExternalEditor(opts: OpenEditorOptions = {}): string {
 	const editorStr = opts.editor || process.env.VISUAL || process.env.EDITOR || "vi";
 	const { bin, args } = splitEditorCommand(editorStr);
+	const commentPrefix = opts.commentPrefix ?? "#";
+	const filename = opts.filename ?? "answer.md";
 
 	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-edit-"));
-	const filePath = path.join(tmpDir, "answer.md");
+	const filePath = path.join(tmpDir, filename);
 
 	try {
-		const header = (opts.headerLines ?? []).map((line) => `# ${line}`).join("\n");
+		const header = (opts.headerLines ?? []).map((line) => `${commentPrefix} ${line}`).join("\n");
 		const template = header
-			? `${header}\n#\n# Write your answer below. Lines starting with '#' are ignored.\n\n${opts.initialText ?? ""}`
+			? `${header}\n${commentPrefix}\n${commentPrefix} Write your answer below. Lines starting with '${commentPrefix}' are ignored.\n\n${opts.initialText ?? ""}`
 			: opts.initialText ?? "";
 		writeFileSync(filePath, template, "utf-8");
 
@@ -187,7 +191,7 @@ export function openExternalEditor(opts: OpenEditorOptions = {}): string {
 		const edited = readFileSync(filePath, "utf-8");
 		return edited
 			.split(/\r?\n/)
-			.filter((line) => !line.startsWith("#"))
+			.filter((line) => !line.startsWith(commentPrefix))
 			.join("\n")
 			.trim();
 	} finally {

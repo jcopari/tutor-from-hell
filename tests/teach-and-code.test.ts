@@ -7,9 +7,12 @@ import {
 	answerSideQuestion,
 	applyPromptOverride,
 	buildStudyChallengeMessages,
+	evaluateCodingSubmission,
 	evaluateTeachStep,
+	generateCodingChallenge,
 	listPromptOverrides,
 	planLessonSteps,
+	runCodeSubmission,
 	summarizeTeachSession,
 } from "../src/engine/index.ts";
 import { FakeLlmProvider } from "../src/llm/index.ts";
@@ -202,5 +205,123 @@ test("prompt-overrides loads shared.md and role-specific markdown via TFH_PROMPT
 		}
 	} finally {
 		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("runCodeSubmission executes isolated js/py/c tests with timeout and compile-error guards", () => {
+	// JS pass
+	const jsPass = runCodeSubmission(
+		"js",
+		"function translate(vpn) { return vpn + 10; }",
+		'if (translate(5) !== 15) process.exit(1); console.log("PASS");',
+	);
+	assert.equal(jsPass.passed, true);
+	assert.match(jsPass.stdout, /PASS/);
+
+	// JS fail
+	const jsFail = runCodeSubmission(
+		"js",
+		"function translate(vpn) { return vpn; }",
+		"if (translate(5) !== 15) { console.error('mismatch'); process.exit(1); }",
+	);
+	assert.equal(jsFail.passed, false);
+	assert.match(jsFail.stderr, /mismatch/);
+
+	// JS timeout
+	const jsTimeout = runCodeSubmission("js", "while (true) {}", "", { timeoutMs: 250 });
+	assert.equal(jsTimeout.passed, false);
+	assert.equal(jsTimeout.timed_out, true);
+
+	// Python pass & fail
+	const pyPass = runCodeSubmission(
+		"py",
+		"def mask_offset(addr):\n    return addr & 0xfff",
+		"assert mask_offset(0x1234) == 0x234\nprint('PY_OK')",
+	);
+	assert.equal(pyPass.passed, true);
+	assert.match(pyPass.stdout, /PY_OK/);
+
+	const pyFail = runCodeSubmission(
+		"py",
+		"def mask_offset(addr):\n    return 0",
+		"assert mask_offset(0x1234) == 0x234",
+	);
+	assert.equal(pyFail.passed, false);
+
+	// C pass & compile error
+	const cPass = runCodeSubmission(
+		"c",
+		"#include <stdio.h>\nint add_pfn(int a, int b) { return a + b; }",
+		'int main(void) { if (add_pfn(2, 3) != 5) return 1; printf("C_OK\\n"); return 0; }',
+	);
+	assert.equal(cPass.passed, true);
+	assert.match(cPass.stdout, /C_OK/);
+
+	const cCompileErr = runCodeSubmission("c", "int broken( { return 0; }", "int main(void){return 0;}");
+	assert.equal(cCompileErr.passed, false);
+	assert.ok(cCompileErr.compile_error);
+});
+
+test("evaluateCodingSubmission caps optimistic LLM outcome when automated tests fail", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const topic = store.upsertTopic({
+			id: "top_code_pte",
+			title: "Page Table Entry Lookup",
+			summary: "Compute physical address from PFN and offset.",
+		});
+
+		const llm = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					prompt: "Implement pfn_to_pa(pfn, offset) in JS for 4KB pages.",
+					starter_code: "function pfn_to_pa(pfn, offset) {\n  // TODO\n}",
+					test_harness: "if (pfn_to_pa(3, 16) !== (3 * 4096 + 16)) process.exit(1);",
+					expected_points: ["Shift PFN by 12 bits", "Add page offset"],
+				}),
+				// Overly generous LLM rubric says success=0.95 even though tests failed
+				JSON.stringify({
+					ai_outcome: "success",
+					ai_score: 0.95,
+					missing_concepts: [],
+					feedback: "Looks plausible.",
+					reference_answer: "(pfn << 12) | offset",
+				}),
+				// Passing submission
+				JSON.stringify({
+					ai_outcome: "success",
+					ai_score: 0.95,
+					missing_concepts: [],
+					feedback: "Clean bitwise shift!",
+					reference_answer: "(pfn << 12) | offset",
+				}),
+			],
+		});
+
+		const challenge = await generateCodingChallenge(store, llm, topic.id, "js");
+		assert.equal(challenge.language, "js");
+		assert.match(challenge.starter_code, /pfn_to_pa/);
+
+		const failedEval = await evaluateCodingSubmission(
+			store,
+			llm,
+			challenge,
+			"function pfn_to_pa(pfn, offset) { return pfn + offset; }",
+		);
+		assert.equal(failedEval.execution.passed, false);
+		assert.equal(failedEval.ai_outcome, "partial");
+		assert.ok(failedEval.ai_score <= 0.6);
+
+		const passedEval = await evaluateCodingSubmission(
+			store,
+			llm,
+			challenge,
+			"function pfn_to_pa(pfn, offset) { return (pfn << 12) | offset; }",
+		);
+		assert.equal(passedEval.execution.passed, true);
+		assert.equal(passedEval.ai_outcome, "success");
+		assert.equal(passedEval.ai_score, 0.95);
+	} finally {
+		store.close();
 	}
 });

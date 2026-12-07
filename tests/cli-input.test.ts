@@ -186,6 +186,27 @@ writeFileSync(target, existing + "\\nLine one from editor\\n\\nLine two from edi
 				}),
 			/exited with code 2/,
 		);
+
+		// Custom commentPrefix: "//" preserves C preprocessor directives (#include) while stripping "//" lines
+		const cOkScript = path.join(tmpDir, "c-editor.mjs");
+		writeFileSync(
+			cOkScript,
+			`import { readFileSync, writeFileSync } from "node:fs";
+const target = process.argv[2];
+const existing = readFileSync(target, "utf-8");
+writeFileSync(target, existing + "#include <stdio.h>\\n// user comment ignored\\nint add(int a, int b) { return a + b; }\\n", "utf-8");
+`,
+			"utf-8",
+		);
+		const cCode = openExternalEditor({
+			editor: `"${process.execPath}" "${cOkScript}"`,
+			headerLines: ["Write add(a, b)"],
+			commentPrefix: "//",
+			filename: "solution.c",
+		});
+		assert.match(cCode, /^#include <stdio\.h>/m);
+		assert.match(cCode, /int add\(int a, int b\)/);
+		assert.equal(cCode.includes("user comment ignored"), false);
 	} finally {
 		rmSync(tmpDir, { recursive: true, force: true });
 	}
