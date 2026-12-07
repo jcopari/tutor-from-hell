@@ -4,7 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { exportForLearnHarness, importLearnHarnessGraph } from "../src/bridge/learnharness.ts";
+import {
+	exportFlashcards,
+	exportForLearnHarness,
+	importLearnHarnessGraph,
+} from "../src/bridge/learnharness.ts";
 import { TutorStore } from "../src/store/sqlite.ts";
 
 test("TutorStore schema, cycle guard, relation approval, and attempt aggregation", () => {
@@ -149,6 +153,7 @@ test("LearnHarness export and read-only JSONL import roundtrip", () => {
 		try {
 			const imported = importLearnHarnessGraph(store, lhDataDir, "operating_systems");
 			assert.equal(imported.nodes_imported, 2);
+			assert.equal(imported.nodes_merged, 0);
 			assert.equal(imported.relations_imported, 1);
 			assert.equal(imported.cycles_rejected, 0);
 
@@ -342,5 +347,169 @@ test("TutorStore migrates legacy chunks table for llm_processed and preserves fl
 		}
 	} finally {
 		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("importLearnHarnessGraph merges existing topics via aliases and exportFlashcards writes Anki TSV & JSON", () => {
+	const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "tfh-aliases-cards-"));
+	const lhDir = path.join(tmpRoot, "lh");
+	const lhGraphDir = path.join(lhDir, "graph");
+	mkdirSync(lhGraphDir, { recursive: true });
+
+	try {
+		const store = new TutorStore(":memory:");
+		try {
+			// Pre-populate a book with root + existing topic "Translation Lookaside Buffer"
+			store.upsertDocumentBundle({
+				schema_version: 1,
+				document: {
+					id: "doc_cards",
+					title: "OSTEP TLB",
+					file_path: "/tmp/tlb.md",
+					checksum: "cards1",
+					domain_area: "operating_systems",
+					total_pages: 5,
+					extracted_at: "2026-12-07T00:00:00Z",
+					warnings: [],
+				},
+				toc: [],
+				chunks: [
+					{
+						id: "c_cards_0",
+						chunk_index: 0,
+						section_ref: "19.1 TLB Algorithm",
+						heading_path: ["19.1 TLB Algorithm"],
+						page_start: 2,
+						page_end: 3,
+						content: "Hardware cache for VPN-to-PFN translations.",
+						char_count: 43,
+						token_estimate: 11,
+					},
+				],
+			});
+			const docRoot = store.upsertTopic({
+				id: "top_doc_root",
+				title: "OSTEP TLB",
+				canonical_key: "ostep-tlb",
+				summary: "Book root",
+				document_id: "doc_cards",
+			});
+			const existingTlb = store.upsertTopic({
+				id: "top_existing_tlb",
+				title: "Translation Lookaside Buffer",
+				canonical_key: "translation-lookaside-buffer",
+				summary: "Short summary.",
+				document_id: "doc_cards",
+				section_ref: "19.1 TLB Algorithm",
+			});
+			const strongTopic = store.upsertTopic({
+				id: "top_strong",
+				title: "Context Switch",
+				canonical_key: "context-switch",
+				summary: "Saving and restoring register state cleanly.",
+				document_id: "doc_cards",
+			});
+			store.addTopicDomain(existingTlb.id, "operating_systems", 1);
+			store.addTopicDomain(strongTopic.id, "operating_systems", 1);
+			store.linkTopicChunk(existingTlb.id, "c_cards_0", 1);
+			store.addRelation({
+				source_topic_id: existingTlb.id,
+				target_topic_id: docRoot.id,
+				relation_type: "part_of",
+				status: "approved",
+			});
+
+			// Record weak attempt with missing_concepts on existingTlb
+			store.recordAttempt({
+				topic_id: existingTlb.id,
+				mode_id: "active_recall",
+				timestamp: "2026-12-06T10:00:00Z",
+				duration_ms: 12_000,
+				self_rating: 2,
+				ai_outcome: "partial",
+				ai_score: 0.5,
+				missing_concepts: ["ASID invalidation on switch"],
+			});
+
+			// Record strong multi-day multi-mode mastery on strongTopic so --weak-only skips it
+			for (const [idx, day] of ["2026-12-01", "2026-12-03", "2026-12-05"].entries()) {
+				store.recordAttempt({
+					topic_id: strongTopic.id,
+					mode_id: idx === 0 ? "active_recall" : "practical_transfer",
+					timestamp: `${day}T10:00:00Z`,
+					duration_ms: 8_000,
+					self_rating: 4,
+					ai_outcome: "success",
+					ai_score: 0.95,
+				});
+			}
+
+			// LearnHarness graph contains "TLB Cache" with alias "Translation Lookaside Buffer" + prerequisite to new "ASID"
+			writeFileSync(
+				path.join(lhGraphDir, "nodes.jsonl"),
+				[
+					JSON.stringify({
+						id: "n_tlb",
+						name: "TLB Cache",
+						statement: "Fast hardware associative cache storing recent virtual-to-physical mappings.",
+						aliases: ["Translation Lookaside Buffer"],
+					}),
+					JSON.stringify({
+						id: "n_asid",
+						name: "Address Space Identifier",
+						statement: "Per-process tag avoiding full TLB flushes.",
+						aliases: ["ASID"],
+					}),
+				].join("\n"),
+				"utf-8",
+			);
+			writeFileSync(
+				path.join(lhGraphDir, "chains.jsonl"),
+				JSON.stringify({
+					id: "c_1",
+					premises: ["n_tlb"],
+					conclusion: "n_asid",
+				}) + "\n",
+				"utf-8",
+			);
+
+			const imp = importLearnHarnessGraph(store, lhDir, "operating_systems");
+			assert.equal(imp.nodes_merged, 1);
+			assert.equal(imp.nodes_imported, 1);
+			assert.equal(imp.relations_imported, 1);
+
+			// Merged topic retains existing id, updates longer summary, and owns the imported prerequisite edge
+			assert.equal(store.getTopic("lh_n_tlb"), null);
+			const updatedTlb = store.getTopic(existingTlb.id)!;
+			assert.match(updatedTlb.summary, /Fast hardware associative cache/);
+			const asidTopic = store.findTopicByCanonicalKey(null, "address-space-identifier")!;
+			const edges = store.listRelations({ topicId: asidTopic.id, status: "approved" });
+			assert.ok(edges.some((e) => e.source_topic_id === existingTlb.id && e.relation_type === "prerequisite_of"));
+
+			// Export weak-only Anki TSV
+			const tsvPath = path.join(tmpRoot, "cards.tsv");
+			const tsvRes = exportFlashcards(store, tsvPath, { format: "anki-tsv", onlyWeak: true });
+			assert.equal(tsvRes.format, "anki-tsv");
+			// existingTlb (weak + gap) and asidTopic (untried) should be exported; docRoot and strongTopic skipped
+			assert.equal(tsvRes.cards_exported, 2);
+			const tsvLines = readFileSync(tsvPath, "utf-8").trim().split("\n");
+			assert.equal(tsvLines.length, 2);
+			for (const line of tsvLines) {
+				assert.equal(line.split("\t").length, 3);
+			}
+			assert.match(tsvLines[0]!, /ASID invalidation on switch/);
+			assert.match(tsvLines[0]!, /19\.1 TLB Algorithm \(pp\. 2-3\)/);
+
+			// Export JSON
+			const jsonPath = path.join(tmpRoot, "cards.json");
+			const jsonRes = exportFlashcards(store, jsonPath, { format: "json", docId: "doc_cards" });
+			assert.equal(jsonRes.cards_exported, 2); // existingTlb + strongTopic (docRoot skipped)
+			const parsedCards = JSON.parse(readFileSync(jsonPath, "utf-8")) as Array<{ front: string; back: string; tags: string }>;
+			assert.equal(parsedCards.length, 2);
+		} finally {
+			store.close();
+		}
+	} finally {
+		rmSync(tmpRoot, { recursive: true, force: true });
 	}
 });

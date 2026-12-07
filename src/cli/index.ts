@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
-import { exportForLearnHarness, importLearnHarnessGraph } from "../bridge/learnharness.ts";
+import {
+	exportFlashcards,
+	exportForLearnHarness,
+	importLearnHarnessGraph,
+} from "../bridge/learnharness.ts";
 import { handleGraphCommand } from "./graph-cmd.ts";
 import { handleProbeCommand, handleStudyCommand } from "./study-cmd.ts";
 import { handleTeachCommand } from "./teach-cmd.ts";
@@ -8,6 +12,7 @@ import {
 	generateGoalCurriculum,
 	getDiagnosticsReport,
 	ingestBundleIntoStore,
+	listPromptOverrides,
 	runPythonExtractor,
 } from "../engine/index.ts";
 import { createProviderFromEnv } from "../llm/index.ts";
@@ -36,6 +41,8 @@ Usage:
   tfh teach [<topic-id>] [--steps <n>] [--plan] [--model <name>] [--no-think] [--json]
   tfh probe <topic-id> [--plan] [--all] [--max-steps <n>] [--model <name>] [--no-think] [--json]
   tfh stats [--topic <id>] [--json]
+  tfh prompts list [--dir <path>] [--json]
+  tfh export-flashcards --out <file> [--format anki-tsv|json] [--doc <id>] [--weak-only] [--json]
   tfh export-learnharness --out <dir> [--doc <id>] [--json]
   tfh import-learnharness <lh-data-dir> --domain <area> [--json]
 `);
@@ -441,6 +448,65 @@ async function main(): Promise<void> {
 			return;
 		}
 
+		if (cmd === "prompts") {
+			const sub = rest[0];
+			const subRest = rest.slice(1);
+			if (sub === "list") {
+				const { values } = parseArgs({
+					args: subRest,
+					options: {
+						dir: { type: "string" },
+						json: { type: "boolean" },
+					},
+				});
+				const status = listPromptOverrides(values.dir);
+				if (values.json) {
+					console.log(JSON.stringify(status, null, 2));
+				} else {
+					console.log(`Prompt overrides directory: ${status.dir}`);
+					console.log(`  shared.md: ${status.shared_active ? "ACTIVE" : "(not set)"}`);
+					for (const r of status.roles) {
+						console.log(`  ${r.file.padEnd(14)} ${r.active ? `ACTIVE (${r.bytes} bytes)` : "(default)"}`);
+					}
+				}
+				return;
+			}
+			throw new Error(`Unknown prompts subcommand: ${sub ?? "(none)"}`);
+		}
+
+		if (cmd === "export-flashcards") {
+			const { values } = parseArgs({
+				args: rest,
+				options: {
+					out: { type: "string" },
+					format: { type: "string" },
+					doc: { type: "string" },
+					"weak-only": { type: "boolean" },
+					json: { type: "boolean" },
+				},
+			});
+			if (!values.out) {
+				throw new Error(
+					"Usage: tfh export-flashcards --out <file> [--format anki-tsv|json] [--doc <id>] [--weak-only]",
+				);
+			}
+			const format = (values.format || "anki-tsv") as "anki-tsv" | "json";
+			if (format !== "anki-tsv" && format !== "json") {
+				throw new Error(`Invalid format '${values.format}'. Choose: anki-tsv, json`);
+			}
+			const res = exportFlashcards(store, values.out, {
+				format,
+				docId: values.doc,
+				onlyWeak: Boolean(values["weak-only"]),
+			});
+			console.log(
+				values.json
+					? JSON.stringify(res, null, 2)
+					: `Exported ${res.cards_exported} flashcard(s) (${res.format}) to ${res.out_path}`,
+			);
+			return;
+		}
+
 		if (cmd === "export-learnharness") {
 			const { values } = parseArgs({
 				args: rest,
@@ -477,7 +543,7 @@ async function main(): Promise<void> {
 			console.log(
 				values.json
 					? JSON.stringify(res, null, 2)
-					: `Imported ${res.nodes_imported} node(s) and ${res.relations_imported} relation(s) (cycles rejected: ${res.cycles_rejected}).`,
+					: `Imported ${res.nodes_imported} node(s) (merged ${res.nodes_merged}) and ${res.relations_imported} relation(s) (cycles rejected: ${res.cycles_rejected}).`,
 			);
 			return;
 		}

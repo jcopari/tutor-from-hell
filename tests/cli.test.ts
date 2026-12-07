@@ -56,6 +56,8 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		assert.match(helpRes.stdout, /Usage:/);
 		assert.match(helpRes.stdout, /tfh serve/);
 		assert.match(helpRes.stdout, /tfh teach/);
+		assert.match(helpRes.stdout, /tfh prompts list/);
+		assert.match(helpRes.stdout, /tfh export-flashcards/);
 		assert.match(helpRes.stdout, /--no-think/);
 		assert.match(helpRes.stdout, /--editor/);
 		assert.match(helpRes.stdout, /--delimiter/);
@@ -246,6 +248,25 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		assert.equal(impRes.code, 0);
 		const impJson = JSON.parse(impRes.stdout) as { nodes_imported: number };
 		assert.equal(impJson.nodes_imported, 1);
+
+		// prompts list & export-flashcards
+		const promptsDir = path.join(tmpDir, "prompts");
+		mkdirSync(promptsDir, { recursive: true });
+		writeFileSync(path.join(promptsDir, "shared.md"), "Custom shared rule", "utf-8");
+		const promptsListRes = await runCli(["prompts", "list", "--dir", promptsDir, "--json"], dbPath);
+		assert.equal(promptsListRes.code, 0, promptsListRes.stderr);
+		const promptsStatus = JSON.parse(promptsListRes.stdout) as { shared_active: boolean };
+		assert.equal(promptsStatus.shared_active, true);
+
+		const cardsOutPath = path.join(tmpDir, "anki.tsv");
+		const cardsRes = await runCli(
+			["export-flashcards", "--out", cardsOutPath, "--format", "anki-tsv", "--weak-only", "--json"],
+			dbPath,
+		);
+		assert.equal(cardsRes.code, 0, cardsRes.stderr);
+		const cardsJson = JSON.parse(cardsRes.stdout) as { cards_exported: number; format: string };
+		assert.equal(cardsJson.format, "anki-tsv");
+		assert.ok(cardsJson.cards_exported >= 1);
 
 		// CLI error handling
 		for (const badArgs of [

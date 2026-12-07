@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import {
 	answerSideQuestion,
+	applyPromptOverride,
+	buildStudyChallengeMessages,
 	evaluateTeachStep,
+	listPromptOverrides,
 	planLessonSteps,
 	summarizeTeachSession,
 } from "../src/engine/index.ts";
@@ -144,5 +150,57 @@ test("planLessonSteps, evaluateTeachStep, and summarizeTeachSession drive one-st
 		assert.deepEqual(summary.missing_concepts, ["TLB caching of PDEs"]);
 	} finally {
 		store.close();
+	}
+});
+
+test("prompt-overrides loads shared.md and role-specific markdown via TFH_PROMPTS_DIR and listPromptOverrides reports status", () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-prompts-"));
+	try {
+		assert.equal(applyPromptOverride("Base sys.", "study", tmpDir), "Base sys.");
+
+		writeFileSync(path.join(tmpDir, "shared.md"), "Always ask in Portuguese and emphasize invariants.", "utf-8");
+		writeFileSync(path.join(tmpDir, "study.md"), "Prefer concrete hardware counterexamples.", "utf-8");
+
+		const status = listPromptOverrides(tmpDir);
+		assert.equal(status.dir, tmpDir);
+		assert.equal(status.shared_active, true);
+		const studyRole = status.roles.find((r) => r.role === "study")!;
+		assert.equal(studyRole.active, true);
+		assert.ok(studyRole.bytes > 0);
+		assert.equal(status.roles.find((r) => r.role === "teach")!.active, false);
+
+		const merged = applyPromptOverride("Base sys.", "study", tmpDir);
+		assert.match(merged, /^Base sys\./);
+		assert.match(merged, /Always ask in Portuguese/);
+		assert.match(merged, /Prefer concrete hardware counterexamples/);
+
+		// Prompt builders honor TFH_PROMPTS_DIR automatically
+		const origDir = process.env.TFH_PROMPTS_DIR;
+		process.env.TFH_PROMPTS_DIR = tmpDir;
+		try {
+			const msgs = buildStudyChallengeMessages({
+				topic: {
+					id: "t1",
+					title: "Paging",
+					canonical_key: "paging",
+					summary: "Virtual to physical mapping",
+					document_id: null,
+					section_ref: null,
+					status: "not_started",
+					created_at: "2026-12-07T00:00:00Z",
+				},
+				modeId: "active_recall",
+				chunks: [],
+				neighbors: [],
+				recentAttempts: [],
+			});
+			assert.match(msgs[0]!.content, /Always ask in Portuguese/);
+			assert.match(msgs[0]!.content, /Prefer concrete hardware counterexamples/);
+		} finally {
+			if (origDir === undefined) delete process.env.TFH_PROMPTS_DIR;
+			else process.env.TFH_PROMPTS_DIR = origDir;
+		}
+	} finally {
+		rmSync(tmpDir, { recursive: true, force: true });
 	}
 });

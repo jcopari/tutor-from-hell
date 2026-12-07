@@ -1,3 +1,4 @@
+export * from "./prompt-overrides.ts";
 export * from "./prompts.ts";
 export * from "./ingest.ts";
 export * from "./study.ts";
