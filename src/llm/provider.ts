@@ -9,6 +9,7 @@ export interface ChatOptions {
 	temperature?: number;
 	jsonMode?: boolean;
 	timeoutMs?: number;
+	think?: boolean;
 }
 
 export interface LlmHealthResult {
@@ -33,7 +34,7 @@ export interface LlmProvider {
  * Extract JSON object/array from raw model text, stripping markdown fences if present.
  */
 export function extractJsonString(raw: string): string {
-	const trimmed = raw.trim();
+	const trimmed = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
 	const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
 	if (fenced?.[1]) {
 		return fenced[1].trim();

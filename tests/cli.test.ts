@@ -54,6 +54,7 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		assert.equal(helpRes.code, 0);
 		assert.match(helpRes.stdout, /Usage:/);
 		assert.match(helpRes.stdout, /tfh serve/);
+		assert.match(helpRes.stdout, /--no-think/);
 
 		const initRes = await runCli(["init"], dbPath);
 		assert.equal(initRes.code, 0);

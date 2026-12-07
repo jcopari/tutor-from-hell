@@ -31,16 +31,16 @@ Usage:
   tfh init
   tfh health [--provider ollama|openai-compat] [--model <name>]
   tfh serve [--port <n>] [--host <addr>]
-  tfh ingest <file> --domain <area> [--title <title>] [--pages <a-b>] [--skip-front-matter] [--no-llm] [--max-chars <n>] [--max-chunks <n>] [--model <name>] [--json]
+  tfh ingest <file> --domain <area> [--title <title>] [--pages <a-b>] [--skip-front-matter] [--no-llm] [--max-chars <n>] [--max-chunks <n>] [--model <name>] [--no-think] [--json]
   tfh graph show [--doc <id>] [--json]
-  tfh graph link <docA> <docB> [--model <name>] [--json]
+  tfh graph link <docA> <docB> [--model <name>] [--no-think] [--json]
   tfh graph review-links [--json]
   tfh graph approve-link <relation-id>
   tfh graph reject-link <relation-id>
   tfh goals list [--json]
   tfh goals set <domain> <target_0_to_1> [weight] [label]
   tfh roadmap [--domain <area>] [--due] [--limit <n>] [--json]
-  tfh study [<topic-id>] [--mode active_recall|self_explanation|interleaving|practical_transfer] [--model <name>]
+  tfh study [<topic-id>] [--mode active_recall|self_explanation|interleaving|practical_transfer] [--model <name>] [--no-think]
   tfh stats [--topic <id>] [--json]
   tfh export-learnharness --out <dir> [--doc <id>] [--json]
   tfh import-learnharness <lh-data-dir> --domain <area> [--json]
@@ -170,6 +170,7 @@ async function main(): Promise<void> {
 					"max-chunks": { type: "string" },
 					provider: { type: "string" },
 					model: { type: "string" },
+					"no-think": { type: "boolean" },
 					json: { type: "boolean" },
 				},
 			});
@@ -187,7 +188,11 @@ async function main(): Promise<void> {
 			});
 			const useLlm = !values["no-llm"];
 			const llm = useLlm
-				? createProviderFromEnv({ provider: values.provider, model: values.model })
+				? createProviderFromEnv({
+						provider: values.provider,
+						model: values.model,
+						think: values["no-think"] ? false : undefined,
+					})
 				: undefined;
 
 			const report = await ingestBundleIntoStore(store, bundle, llm, {
@@ -257,13 +262,18 @@ async function main(): Promise<void> {
 					options: {
 						provider: { type: "string" },
 						model: { type: "string" },
+						"no-think": { type: "boolean" },
 						json: { type: "boolean" },
 					},
 				});
 				if (positionals.length < 2) {
 					throw new Error("Usage: tfh graph link <docA> <docB>");
 				}
-				const llm = createProviderFromEnv({ provider: values.provider, model: values.model });
+				const llm = createProviderFromEnv({
+					provider: values.provider,
+					model: values.model,
+					think: values["no-think"] ? false : undefined,
+				});
 				const result = await suggestCrossBookLinks(store, llm, positionals[0]!, positionals[1]!);
 				console.log(
 					values.json
@@ -397,6 +407,7 @@ async function main(): Promise<void> {
 					mode: { type: "string" },
 					provider: { type: "string" },
 					model: { type: "string" },
+					"no-think": { type: "boolean" },
 				},
 			});
 			const modeRaw = values.mode || "active_recall";
@@ -416,7 +427,11 @@ async function main(): Promise<void> {
 				topicId = top.topic.id;
 			}
 
-			const llm = createProviderFromEnv({ provider: values.provider, model: values.model });
+			const llm = createProviderFromEnv({
+				provider: values.provider,
+				model: values.model,
+				think: values["no-think"] ? false : undefined,
+			});
 			const challenge = await generateStudyChallenge(store, llm, topicId, modeRaw);
 
 			console.log(`\n=== Study Session: ${challenge.topic.title} [${challenge.mode_id}] ===`);
