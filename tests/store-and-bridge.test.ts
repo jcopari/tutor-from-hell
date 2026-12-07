@@ -36,6 +36,23 @@ test("TutorStore schema, cycle guard, relation approval, and attempt aggregation
 			/Cycle rejected/,
 		);
 
+		store.addRelation({
+			source_topic_id: t2.id,
+			target_topic_id: t1.id,
+			relation_type: "part_of",
+			status: "approved",
+		});
+		assert.throws(
+			() =>
+				store.addRelation({
+					source_topic_id: t1.id,
+					target_topic_id: t2.id,
+					relation_type: "part_of",
+					status: "approved",
+				}),
+			/Cycle rejected/,
+		);
+
 		const suggested = store.addRelation({
 			source_topic_id: t1.id,
 			target_topic_id: t2.id,

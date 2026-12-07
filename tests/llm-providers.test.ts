@@ -56,6 +56,39 @@ test("chatJsonWithRepair succeeds on valid JSON, repairs malformed JSON once, an
 		() => chatJsonWithRepair(brokenFake, [{ role: "user", content: "hi" }]),
 		SyntaxError,
 	);
+
+	// Schema mismatch (valid JSON, wrong shape) triggers automatic repair when validateJson is supplied
+	const wrongSchemaFake = new FakeLlmProvider({
+		responses: ['{"id": "top_1", "title": "Misaligned"}', '{"links": [{"a": 1}]}'],
+	});
+	const repaired = await chatJsonWithRepair<{ links: Array<{ a: number }> }>(
+		wrongSchemaFake,
+		[{ role: "user", content: "link" }],
+		{
+			validateJson: (parsed) =>
+				typeof parsed === "object" &&
+				parsed !== null &&
+				Array.isArray((parsed as { links?: unknown }).links)
+					? null
+					: "Expected JSON object with 'links' array.",
+		},
+	);
+	assert.deepEqual(repaired, { links: [{ a: 1 }] });
+	assert.equal(wrongSchemaFake.calls.length, 2);
+	assert.match(wrongSchemaFake.calls[1]!.messages[2]!.content, /links/);
+
+	const persistentWrongSchema = new FakeLlmProvider({
+		responses: ['{"id": "1"}', '{"still_wrong": true}'],
+	});
+	await assert.rejects(
+		() =>
+			chatJsonWithRepair(
+				persistentWrongSchema,
+				[{ role: "user", content: "link" }],
+				{ validateJson: () => "Missing links array." },
+			),
+		/Missing links array/,
+	);
 });
 
 test("OllamaProvider chat, listModels, healthCheck, and error handling with mocked fetch", async () => {

@@ -8,7 +8,7 @@ import {
 	DEFAULT_CAREER_GOALS,
 	DEFAULT_STUDY_MODES,
 	replayScheduleFromAttempts,
-	wouldCreatePrerequisiteCycle,
+	wouldCreateRelationCycle,
 	type AiOutcome,
 	type Attempt,
 	type CareerGoal,
@@ -522,11 +522,21 @@ export class TutorStore {
 		created_at?: string;
 	}): TopicRelation {
 		const status: RelationStatus = input.status ?? "approved";
-		if (input.relation_type === "prerequisite_of" && status !== "rejected") {
-			const existing = this.listRelations({ relationType: "prerequisite_of" });
-			if (wouldCreatePrerequisiteCycle(existing, input.source_topic_id, input.target_topic_id)) {
+		if (
+			(input.relation_type === "prerequisite_of" || input.relation_type === "part_of") &&
+			status !== "rejected"
+		) {
+			const existing = this.listRelations({ relationType: input.relation_type });
+			if (
+				wouldCreateRelationCycle(
+					existing,
+					input.source_topic_id,
+					input.target_topic_id,
+					input.relation_type,
+				)
+			) {
 				throw new Error(
-					`Cycle rejected: adding prerequisite_of (${input.source_topic_id} -> ${input.target_topic_id}) would create a cycle.`,
+					`Cycle rejected: adding ${input.relation_type} (${input.source_topic_id} -> ${input.target_topic_id}) would create a cycle.`,
 				);
 			}
 		}
@@ -608,13 +618,23 @@ export class TutorStore {
 		}
 		const rel = this.mapRelation(existingRow);
 
-		if (rel.relation_type === "prerequisite_of" && status === "approved") {
-			const others = this.listRelations({ relationType: "prerequisite_of" }).filter(
+		if (
+			(rel.relation_type === "prerequisite_of" || rel.relation_type === "part_of") &&
+			status === "approved"
+		) {
+			const others = this.listRelations({ relationType: rel.relation_type }).filter(
 				(r) => r.id !== relationId,
 			);
-			if (wouldCreatePrerequisiteCycle(others, rel.source_topic_id, rel.target_topic_id)) {
+			if (
+				wouldCreateRelationCycle(
+					others,
+					rel.source_topic_id,
+					rel.target_topic_id,
+					rel.relation_type,
+				)
+			) {
 				throw new Error(
-					`Cannot approve relation ${relationId}: prerequisite_of (${rel.source_topic_id} -> ${rel.target_topic_id}) creates a cycle.`,
+					`Cannot approve relation ${relationId}: ${rel.relation_type} (${rel.source_topic_id} -> ${rel.target_topic_id}) creates a cycle.`,
 				);
 			}
 		}

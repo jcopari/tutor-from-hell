@@ -58,8 +58,8 @@ export function buildCrossBookLinkMessages(params: {
 }): ChatMessage[] {
 	const fmt = (topics: ReadonlyArray<Topic>) =>
 		topics
-			.slice(0, 80)
-			.map((t) => `- id=${t.id} | key=${t.canonical_key} | title=${t.title} | summary=${t.summary}`)
+			.slice(0, 60)
+			.map((t) => `- [${t.id}] ${t.title} — ${(t.summary || "").slice(0, 140)}`)
 			.join("\n");
 
 	return [
@@ -67,11 +67,11 @@ export function buildCrossBookLinkMessages(params: {
 			role: "system",
 			content:
 				"You connect concepts across two technical books into a unified study graph.\n" +
-				"Propose only high-signal cross-book edges between Book A topics and Book B topics.\n" +
-				"Every link MUST connect one topic from Book A with one topic from Book B (never two topics from the same book).\n" +
+				"Propose high-signal cross-book edges between Book A topics and Book B topics (ideally 3 to 15 pairs).\n" +
+				"Every link MUST use exact IDs (e.g. 'top_...') connecting one topic from Book A with one topic from Book B (never two topics from the same book).\n" +
 				"Valid relation_type: related_to, contrasts_with, deepens, prerequisite_of.\n" +
-				"Return valid JSON ONLY matching:\n" +
-				'{\n  "links": [{ "source_topic_id": string, "target_topic_id": string, "relation_type": string, "confidence": number, "rationale": string }]\n}',
+				"Return ONE JSON object with a 'links' array ONLY (do NOT return a single topic object):\n" +
+				'{\n  "links": [\n    { "source_topic_id": "top_from_a", "target_topic_id": "top_from_b", "relation_type": "deepens", "confidence": 0.9, "rationale": "short reason" }\n  ]\n}',
 		},
 		{
 			role: "user",

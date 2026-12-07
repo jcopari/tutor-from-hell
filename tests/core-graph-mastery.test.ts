@@ -17,6 +17,7 @@ import {
 	summarizeFsrsSchedule,
 	topologicalSortTopics,
 	wouldCreatePrerequisiteCycle,
+	wouldCreateRelationCycle,
 	type Attempt,
 	type FsrsSchedule,
 	type Topic,
@@ -674,4 +675,29 @@ test("collectPrerequisiteAncestors returns strict ancestors in foundational-firs
 	];
 	assert.deepEqual(collectPrerequisiteAncestors("Target", edges), ["A", "B", "C"]);
 	assert.deepEqual(collectPrerequisiteAncestors("A", edges), []);
+});
+
+test("wouldCreateRelationCycle guards part_of cycles and findCrossBookCandidates prevents Hit/Miss false positives", () => {
+	const partOfEdges = [
+		{ source_topic_id: "A", target_topic_id: "B", relation_type: "part_of" as const, status: "approved" as const },
+	];
+	assert.equal(wouldCreateRelationCycle(partOfEdges, "B", "A", "part_of"), true);
+	assert.equal(wouldCreateRelationCycle(partOfEdges, "C", "A", "part_of"), false);
+
+	const ostep = [
+		{ id: "o_miss", title: "Handling TLB Misses", canonical_key: "handling-tlb-misses" },
+	];
+	const csapp = [
+		{ id: "c_hit", title: "TLB Hit Handling", canonical_key: "tlb-hit-handling" },
+		{ id: "c_miss", title: "TLB Miss Handling", canonical_key: "tlb-miss-handling" },
+	];
+	const cands = findCrossBookCandidates(ostep, csapp);
+	assert.equal(
+		cands.some((c) => c.source_topic_id === "o_miss" && c.target_topic_id === "c_miss"),
+		true,
+	);
+	assert.equal(
+		cands.some((c) => c.source_topic_id === "o_miss" && c.target_topic_id === "c_hit"),
+		false,
+	);
 });

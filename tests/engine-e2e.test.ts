@@ -833,3 +833,80 @@ test("Blind practice challenge instructs LLM not to reveal topic title", async (
 		store.close();
 	}
 });
+
+test("suggestCrossBookLinks repairs misaligned JSON schema, resolves canonical keys, and tracks unknown IDs", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		store.upsertDocumentBundle({
+			schema_version: 1,
+			document: {
+				id: "doc_ostep_rep",
+				title: "OSTEP",
+				file_path: "/tmp/o.md",
+				checksum: "o1",
+				domain_area: "operating_systems",
+				total_pages: 1,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [],
+		});
+		store.upsertDocumentBundle({
+			schema_version: 1,
+			document: {
+				id: "doc_csapp_rep",
+				title: "CSAPP",
+				file_path: "/tmp/c.md",
+				checksum: "c1",
+				domain_area: "computer_architecture",
+				total_pages: 1,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [],
+		});
+		const oTlb = store.upsertTopic({
+			title: "TLB Miss",
+			canonical_key: "tlb-miss",
+			document_id: "doc_ostep_rep",
+		});
+		const cTlb = store.upsertTopic({
+			title: "TLB Miss Handling",
+			canonical_key: "tlb-miss-handling",
+			document_id: "doc_csapp_rep",
+		});
+
+		const llm = new FakeLlmProvider({
+			responses: [
+				// Turn 1 mimics a single topic object instead of { links: [...] }
+				JSON.stringify({ id: oTlb.id, title: oTlb.title }),
+				// Repair turn returns schema-valid { links: [...] } with bracketed/canonical refs + one unknown ref
+				JSON.stringify({
+					links: [
+						{
+							source_topic_id: `[${oTlb.id}]`,
+							target_topic_id: cTlb.canonical_key,
+							relation_type: "related_to",
+							confidence: 0.9,
+							rationale: "Both cover TLB miss resolution",
+						},
+						{
+							source_topic_id: "top_does_not_exist",
+							target_topic_id: cTlb.id,
+							relation_type: "related_to",
+						},
+					],
+				}),
+			],
+		});
+
+		const res = await suggestCrossBookLinks(store, llm, "doc_ostep_rep", "doc_csapp_rep");
+		assert.equal(llm.calls.length, 2);
+		assert.equal(res.suggested_count, 1);
+		assert.equal(res.skipped_unknown, 1);
+	} finally {
+		store.close();
+	}
+});
