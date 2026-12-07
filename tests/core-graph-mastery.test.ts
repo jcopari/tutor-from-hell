@@ -6,6 +6,7 @@ import {
 	computeTopicMastery,
 	createSchedule,
 	DEFAULT_CAREER_GOALS,
+	findCrossBookCandidates,
 	isFrontMatterSection,
 	normalizeTopicTitle,
 	rate,
@@ -384,4 +385,53 @@ test("recommendNextTopics prioritizes FSRS due reviews (even consolidated) and c
 	});
 	assert.equal(dueOnly.recommendations.length, 1);
 	assert.equal(dueOnly.recommendations[0]!.topic.id, "t_due_cons");
+});
+
+test("findCrossBookCandidates ranks exact and partial concept overlaps across two books", () => {
+	const topicsA = [
+		{ id: "a_root", title: "OSTEP", canonical_key: "ostep" },
+		{ id: "a_vm", title: "Virtual Memory", canonical_key: "virtual-memory" },
+		{ id: "a_pt", title: "Page Tables", canonical_key: "page-tables" },
+		{ id: "a_tlb", title: "Paging and TLB", canonical_key: "paging-and-tlb" },
+		{ id: "a_sched", title: "CPU Scheduling", canonical_key: "cpu-scheduling" },
+	];
+	const topicsB = [
+		{ id: "b_root", title: "CSAPP", canonical_key: "csapp" },
+		{ id: "b_vm", title: "Virtual Memory", canonical_key: "virtual-memory" },
+		{ id: "b_mlpt", title: "Multi-Level Page Tables", canonical_key: "multi-level-page-tables" },
+		{ id: "b_tlb", title: "TLB Address Translation", canonical_key: "tlb-address-translation" },
+		{ id: "b_net", title: "Network Sockets", canonical_key: "network-sockets" },
+	];
+
+	const candidates = findCrossBookCandidates(topicsA, topicsB, {
+		excludeTopicIds: new Set(["a_root", "b_root"]),
+	});
+
+	const exactVm = candidates.find(
+		(c) => c.source_topic_id === "a_vm" && c.target_topic_id === "b_vm",
+	);
+	assert.ok(exactVm);
+	assert.ok(exactVm.confidence >= 0.9);
+	assert.equal(exactVm.relation_type, "related_to");
+
+	const ptMatch = candidates.find(
+		(c) => c.source_topic_id === "a_pt" && c.target_topic_id === "b_mlpt",
+	);
+	assert.ok(ptMatch);
+	assert.match(ptMatch.rationale, /page|tables/);
+
+	const tlbMatch = candidates.find(
+		(c) => c.source_topic_id === "a_tlb" && c.target_topic_id === "b_tlb",
+	);
+	assert.ok(tlbMatch);
+	assert.match(tlbMatch.rationale, /tlb/);
+
+	assert.equal(
+		candidates.some((c) => c.source_topic_id === "a_sched" || c.target_topic_id === "b_net"),
+		false,
+	);
+	assert.equal(
+		candidates.some((c) => c.source_topic_id === "a_root" || c.target_topic_id === "b_root"),
+		false,
+	);
 });

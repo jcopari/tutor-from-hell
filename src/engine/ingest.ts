@@ -4,11 +4,14 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
 	canonicalizeKey,
+	findCrossBookCandidates,
 	isFrontMatterSection,
 	normalizeTopicTitle,
 	type ExtractedDocumentBundle,
+	type RelationStatus,
 	type RelationType,
 	type Topic,
+	type TopicRelation,
 } from "../core/index.ts";
 import type { LlmProvider } from "../llm/index.ts";
 import type { TutorStore } from "../store/sqlite.ts";
@@ -366,7 +369,7 @@ export async function suggestCrossBookLinks(
 	llm: LlmProvider,
 	docAId: string,
 	docBId: string,
-): Promise<{ suggested_count: number; skipped_cycles: number }> {
+): Promise<{ suggested_count: number; skipped_cycles: number; skipped_intrabook: number }> {
 	const docA = store.getDocument(docAId);
 	const docB = store.getDocument(docBId);
 	if (!docA || !docB) {
@@ -375,7 +378,8 @@ export async function suggestCrossBookLinks(
 
 	const topicsA = store.listTopics({ documentId: docAId });
 	const topicsB = store.listTopics({ documentId: docBId });
-	const validIds = new Set([...topicsA, ...topicsB].map((t) => t.id));
+	const idsA = new Set(topicsA.map((t) => t.id));
+	const idsB = new Set(topicsB.map((t) => t.id));
 
 	const payload = await llm.chatJson<CrossBookLinksPayload>(
 		buildCrossBookLinkMessages({
@@ -388,19 +392,27 @@ export async function suggestCrossBookLinks(
 
 	let suggestedCount = 0;
 	let skippedCycles = 0;
+	let skippedIntrabook = 0;
 
 	for (const link of payload.links ?? []) {
-		if (!validIds.has(link.source_topic_id) || !validIds.has(link.target_topic_id)) {
+		const src = link.source_topic_id;
+		const tgt = link.target_topic_id;
+		if ((!idsA.has(src) && !idsB.has(src)) || (!idsA.has(tgt) && !idsB.has(tgt))) {
 			continue;
 		}
-		if (link.source_topic_id === link.target_topic_id) {
+		if (src === tgt) {
+			continue;
+		}
+		const isCrossBook = (idsA.has(src) && idsB.has(tgt)) || (idsB.has(src) && idsA.has(tgt));
+		if (!isCrossBook) {
+			skippedIntrabook++;
 			continue;
 		}
 		const relType = normalizeRelationType(link.relation_type);
 		try {
 			store.addRelation({
-				source_topic_id: link.source_topic_id,
-				target_topic_id: link.target_topic_id,
+				source_topic_id: src,
+				target_topic_id: tgt,
 				relation_type: relType,
 				status: "suggested",
 				confidence: Math.max(0, Math.min(1, link.confidence ?? 0.75)),
@@ -416,5 +428,108 @@ export async function suggestCrossBookLinks(
 		}
 	}
 
-	return { suggested_count: suggestedCount, skipped_cycles: skippedCycles };
+	return { suggested_count: suggestedCount, skipped_cycles: skippedCycles, skipped_intrabook: skippedIntrabook };
+}
+
+/**
+ * Deterministic cross-book link suggestion using canonical-key and token overlap without LLM calls.
+ */
+export function suggestCrossBookLinksDeterministic(
+	store: TutorStore,
+	docAId: string,
+	docBId: string,
+	opts: { minScore?: number; maxLinks?: number } = {},
+): { suggested_count: number; candidates_evaluated: number } {
+	const docA = store.getDocument(docAId);
+	const docB = store.getDocument(docBId);
+	if (!docA || !docB) {
+		throw new Error(`Document not found: ${!docA ? docAId : docBId}`);
+	}
+
+	const topicsA = store.listTopics({ documentId: docAId });
+	const topicsB = store.listTopics({ documentId: docBId });
+	const rootKeyA = canonicalizeKey(docA.title);
+	const rootKeyB = canonicalizeKey(docB.title);
+	const excludeTopicIds = new Set<string>();
+	for (const t of topicsA) {
+		if (t.canonical_key === rootKeyA) excludeTopicIds.add(t.id);
+	}
+	for (const t of topicsB) {
+		if (t.canonical_key === rootKeyB) excludeTopicIds.add(t.id);
+	}
+
+	const candidates = findCrossBookCandidates(topicsA, topicsB, {
+		...opts,
+		excludeTopicIds,
+	});
+
+	let suggestedCount = 0;
+	for (const cand of candidates) {
+		store.addRelation({
+			source_topic_id: cand.source_topic_id,
+			target_topic_id: cand.target_topic_id,
+			relation_type: cand.relation_type,
+			status: "suggested",
+			confidence: cand.confidence,
+			rationale: cand.rationale,
+		});
+		suggestedCount++;
+	}
+
+	return {
+		suggested_count: suggestedCount,
+		candidates_evaluated: candidates.length,
+	};
+}
+
+export interface EnrichedRelation extends TopicRelation {
+	source_title: string;
+	source_document_id: string | null;
+	source_document_title: string | null;
+	target_title: string;
+	target_document_id: string | null;
+	target_document_title: string | null;
+	is_cross_book: boolean;
+}
+
+export function listEnrichedRelations(
+	store: TutorStore,
+	opts: { status?: RelationStatus | "all"; docId?: string; crossBookOnly?: boolean } = {},
+): EnrichedRelation[] {
+	const status = opts.status ?? "suggested";
+	const relations =
+		status === "all" ? store.listRelations() : store.listRelations({ status });
+	const docsById = new Map(store.listDocuments().map((d) => [d.id, d.title]));
+	const topicsById = new Map(store.listTopics().map((t) => [t.id, t]));
+
+	return relations
+		.map((r) => {
+			const src = topicsById.get(r.source_topic_id);
+			const tgt = topicsById.get(r.target_topic_id);
+			const srcDocId = src?.document_id ?? null;
+			const tgtDocId = tgt?.document_id ?? null;
+			return {
+				...r,
+				source_title: src?.title ?? r.source_topic_id,
+				source_document_id: srcDocId,
+				source_document_title: srcDocId ? (docsById.get(srcDocId) ?? null) : null,
+				target_title: tgt?.title ?? r.target_topic_id,
+				target_document_id: tgtDocId,
+				target_document_title: tgtDocId ? (docsById.get(tgtDocId) ?? null) : null,
+				is_cross_book: Boolean(srcDocId && tgtDocId && srcDocId !== tgtDocId),
+			};
+		})
+		.filter((item) => {
+			if (
+				opts.docId &&
+				item.source_document_id !== opts.docId &&
+				item.target_document_id !== opts.docId
+			) {
+				return false;
+			}
+			if (opts.crossBookOnly && !item.is_cross_book) {
+				return false;
+			}
+			return true;
+		});
 }

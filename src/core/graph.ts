@@ -250,3 +250,116 @@ export function computeDownstreamDependents(
 
 	return result;
 }
+
+export interface CrossBookCandidate {
+	source_topic_id: string;
+	target_topic_id: string;
+	relation_type: RelationType;
+	confidence: number;
+	rationale: string;
+	matched_tokens: string[];
+}
+
+const CROSS_BOOK_STOPWORDS = new Set([
+	"the",
+	"and",
+	"for",
+	"with",
+	"from",
+	"into",
+	"of",
+	"in",
+	"on",
+	"to",
+	"a",
+	"an",
+	"by",
+	"chapter",
+	"section",
+	"introduction",
+	"overview",
+	"part",
+]);
+
+function extractTopicTokens(title: string, canonicalKey: string): string[] {
+	const parts = [canonicalizeKey(canonicalKey), canonicalizeKey(title)];
+	const seen = new Set<string>();
+	for (const part of parts) {
+		for (const tok of part.split("-")) {
+			if (tok.length < 2 || CROSS_BOOK_STOPWORDS.has(tok)) continue;
+			seen.add(tok);
+		}
+	}
+	return [...seen];
+}
+
+/**
+ * Deterministically rank candidate cross-book concept links using canonical keys and token overlap.
+ */
+export function findCrossBookCandidates(
+	topicsA: ReadonlyArray<{ id: string; title: string; canonical_key: string; summary?: string }>,
+	topicsB: ReadonlyArray<{ id: string; title: string; canonical_key: string; summary?: string }>,
+	opts: { minScore?: number; maxLinks?: number; excludeTopicIds?: ReadonlySet<string> } = {},
+): CrossBookCandidate[] {
+	const minScore = opts.minScore ?? 0.34;
+	const maxLinks = opts.maxLinks ?? 25;
+	const exclude = opts.excludeTopicIds;
+
+	const tokensB = topicsB
+		.filter((b) => !exclude?.has(b.id))
+		.map((b) => ({
+			topic: b,
+			key: canonicalizeKey(b.canonical_key || b.title),
+			tokens: extractTopicTokens(b.title, b.canonical_key),
+		}));
+
+	const candidates: CrossBookCandidate[] = [];
+	for (const a of topicsA) {
+		if (exclude?.has(a.id)) continue;
+		const keyA = canonicalizeKey(a.canonical_key || a.title);
+		const tokA = extractTopicTokens(a.title, a.canonical_key);
+		if (tokA.length === 0) continue;
+		const setA = new Set(tokA);
+
+		for (const entryB of tokensB) {
+			if (a.id === entryB.topic.id || entryB.tokens.length === 0) continue;
+			const setB = new Set(entryB.tokens);
+			const matched = tokA.filter((t) => setB.has(t)).sort();
+			if (matched.length === 0) continue;
+
+			let score: number;
+			if (keyA === entryB.key) {
+				score = 0.95;
+			} else {
+				const unionSize = new Set([...setA, ...setB]).size;
+				const jaccard = matched.length / unionSize;
+				const minLen = Math.min(setA.size, setB.size);
+				const overlap = matched.length / minLen;
+				score = 0.45 * jaccard + 0.55 * overlap;
+				if (matched.length === minLen) {
+					score = Math.min(0.9, score + 0.15);
+				}
+			}
+
+			if (score >= minScore) {
+				candidates.push({
+					source_topic_id: a.id,
+					target_topic_id: entryB.topic.id,
+					relation_type: "related_to",
+					confidence: Number(score.toFixed(2)),
+					rationale: `Shared concept terms: ${matched.join(", ")}`,
+					matched_tokens: matched,
+				});
+			}
+		}
+	}
+
+	candidates.sort((x, y) => {
+		if (y.confidence !== x.confidence) return y.confidence - x.confidence;
+		const srcCmp = x.source_topic_id.localeCompare(y.source_topic_id);
+		if (srcCmp !== 0) return srcCmp;
+		return x.target_topic_id.localeCompare(y.target_topic_id);
+	});
+
+	return candidates.slice(0, maxLinks);
+}

@@ -13,16 +13,62 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 	const dbPath = path.join(tmpDir, "mcp-test.db");
 
 	const store = new TutorStore(dbPath);
+	store.upsertDocumentBundle({
+		schema_version: 1,
+		document: {
+			id: "doc_ostep",
+			title: "OSTEP",
+			file_path: "/tmp/ostep.md",
+			checksum: "ostep",
+			domain_area: "operating_systems",
+			total_pages: 10,
+			extracted_at: "2026-12-06T12:00:00Z",
+			warnings: [],
+		},
+		toc: [],
+		chunks: [],
+	});
+	store.upsertDocumentBundle({
+		schema_version: 1,
+		document: {
+			id: "doc_csapp",
+			title: "CSAPP",
+			file_path: "/tmp/csapp.md",
+			checksum: "csapp",
+			domain_area: "computer_architecture",
+			total_pages: 10,
+			extracted_at: "2026-12-06T12:00:00Z",
+			warnings: [],
+		},
+		toc: [],
+		chunks: [],
+	});
 	const topic = store.upsertTopic({
 		id: "top_ostep_paging",
 		title: "Paging & Multi-level Page Tables",
 		summary: "Split linear page table into hierarchical tree to save memory.",
+		document_id: "doc_ostep",
 	});
 	store.addTopicDomain(topic.id, "operating_systems", 1.0);
+	const csappTopic = store.upsertTopic({
+		id: "top_csapp_paging",
+		title: "Core i7 Page Tables",
+		summary: "4-level x86-64 page table hardware walk.",
+		document_id: "doc_csapp",
+	});
+	store.addTopicDomain(csappTopic.id, "computer_architecture", 1.0);
+	const crossRel = store.addRelation({
+		source_topic_id: topic.id,
+		target_topic_id: csappTopic.id,
+		relation_type: "deepens",
+		status: "suggested",
+		rationale: "CSAPP details hardware PTE format for OSTEP paging",
+	});
 	const overdueTopic = store.upsertTopic({
 		id: "top_ostep_lde",
 		title: "Limited Direct Execution",
 		summary: "User/kernel mode transitions via trap table.",
+		document_id: "doc_ostep",
 	});
 	store.addTopicDomain(overdueTopic.id, "operating_systems", 1.0);
 	store.recordAttempt({
@@ -90,15 +136,17 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 
 		const listRes = await rpc(3, "tools/list");
 		const tools = (listRes.result as { tools: Array<{ name: string }> }).tools;
-		assert.equal(tools.length, 7);
+		assert.equal(tools.length, 9);
 		assert.ok(tools.some((t) => t.name === "tfh_get_due_reviews"));
+		assert.ok(tools.some((t) => t.name === "tfh_list_pending_links"));
+		assert.ok(tools.some((t) => t.name === "tfh_review_link"));
 
 		const radarRes = await rpc(4, "tools/call", { name: "tfh_get_radar", arguments: {} });
 		const radarParsed = JSON.parse(
 			(radarRes.result as { content: Array<{ text: string }> }).content[0]!.text,
 		) as { radar: unknown[]; total_topics: number };
 		assert.ok(radarParsed.radar.length >= 6);
-		assert.equal(radarParsed.total_topics, 2);
+		assert.equal(radarParsed.total_topics, 3);
 
 		const listTopicsRes = await rpc(5, "tools/call", {
 			name: "tfh_list_topics",
@@ -171,6 +219,46 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 			(statsRes.result as { content: Array<{ text: string }> }).content[0]!.text,
 		) as { total_attempts: number };
 		assert.equal(statsParsed.total_attempts, 2);
+
+		const pendingLinksRes = await rpc(14, "tools/call", {
+			name: "tfh_list_pending_links",
+			arguments: { cross_book_only: true },
+		});
+		const pendingLinks = JSON.parse(
+			(pendingLinksRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+		) as Array<{
+			id: string;
+			is_cross_book: boolean;
+			source_title: string;
+			target_title: string;
+		}>;
+		assert.equal(pendingLinks.length, 1);
+		assert.equal(pendingLinks[0]!.id, crossRel.id);
+		assert.equal(pendingLinks[0]!.is_cross_book, true);
+		assert.equal(pendingLinks[0]!.source_title, "Paging & Multi-level Page Tables");
+		assert.equal(pendingLinks[0]!.target_title, "Core i7 Page Tables");
+
+		const reviewLinkRes = await rpc(15, "tools/call", {
+			name: "tfh_review_link",
+			arguments: { relation_id: crossRel.id, status: "approved" },
+		});
+		const reviewedLink = JSON.parse(
+			(reviewLinkRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+		) as { id: string; status: string };
+		assert.equal(reviewedLink.id, crossRel.id);
+		assert.equal(reviewedLink.status, "approved");
+
+		const invalidReviewStatusRes = await rpc(16, "tools/call", {
+			name: "tfh_review_link",
+			arguments: { relation_id: crossRel.id, status: "bogus" },
+		});
+		assert.equal((invalidReviewStatusRes.result as { isError: boolean }).isError, true);
+
+		const missingReviewRes = await rpc(17, "tools/call", {
+			name: "tfh_review_link",
+			arguments: { relation_id: "rel_missing", status: "approved" },
+		});
+		assert.equal((missingReviewRes.result as { isError: boolean }).isError, true);
 
 		// Error cases
 		const parseErr = await rawLine("{not json");

@@ -57,7 +57,10 @@ export function buildCrossBookLinkMessages(params: {
 	topicsB: ReadonlyArray<Topic>;
 }): ChatMessage[] {
 	const fmt = (topics: ReadonlyArray<Topic>) =>
-		topics.map((t) => `- id=${t.id} | key=${t.canonical_key} | title=${t.title} | summary=${t.summary}`).join("\n");
+		topics
+			.slice(0, 80)
+			.map((t) => `- id=${t.id} | key=${t.canonical_key} | title=${t.title} | summary=${t.summary}`)
+			.join("\n");
 
 	return [
 		{
@@ -65,6 +68,7 @@ export function buildCrossBookLinkMessages(params: {
 			content:
 				"You connect concepts across two technical books into a unified study graph.\n" +
 				"Propose only high-signal cross-book edges between Book A topics and Book B topics.\n" +
+				"Every link MUST connect one topic from Book A with one topic from Book B (never two topics from the same book).\n" +
 				"Valid relation_type: related_to, contrasts_with, deepens, prerequisite_of.\n" +
 				"Return valid JSON ONLY matching:\n" +
 				'{\n  "links": [{ "source_topic_id": string, "target_topic_id": string, "relation_type": string, "confidence": number, "rationale": string }]\n}',

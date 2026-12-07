@@ -281,3 +281,117 @@ test("CLI serve: starts local HTTP visualizer on port 0, serves UI + API, and sh
 		rmSync(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("CLI multi-book curation: OSTEP <-> CSAPP ingest, graph link --no-llm, add-link, review-links --cross-book, approve-link --all, and graph show --cross-book", async () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-multibook-cli-"));
+	const dbPath = path.join(tmpDir, "multibook.db");
+	const ostepPath = path.join(tmpDir, "ostep.md");
+	const csappPath = path.join(tmpDir, "csapp.md");
+
+	writeFileSync(
+		ostepPath,
+		"# OSTEP Book\n\n## Virtual Memory\n\nAddress spaces in OS.\n\n## Page Tables\n\nMapping virtual pages.\n",
+		"utf-8",
+	);
+	writeFileSync(
+		csappPath,
+		"# CSAPP Book\n\n## Virtual Memory\n\nHardware MMU address translation.\n\n## Multi-Level Page Tables\n\nFour-level page table walk on x86-64.\n",
+		"utf-8",
+	);
+
+	try {
+		const ostepIngest = JSON.parse(
+			(
+				await runCli(
+					["ingest", ostepPath, "--domain", "operating_systems", "--title", "OSTEP Book", "--no-llm", "--json"],
+					dbPath,
+				)
+			).stdout,
+		) as { document_id: string };
+		const csappIngest = JSON.parse(
+			(
+				await runCli(
+					["ingest", csappPath, "--domain", "computer_architecture", "--title", "CSAPP Book", "--no-llm", "--json"],
+					dbPath,
+				)
+			).stdout,
+		) as { document_id: string };
+
+		const linkRes = await runCli(
+			["graph", "link", ostepIngest.document_id, csappIngest.document_id, "--no-llm", "--json"],
+			dbPath,
+		);
+		assert.equal(linkRes.code, 0, linkRes.stderr);
+		const linkJson = JSON.parse(linkRes.stdout) as { suggested_count: number };
+		assert.ok(linkJson.suggested_count >= 1);
+
+		const reviewJsonRes = await runCli(["graph", "review-links", "--cross-book", "--json"], dbPath);
+		assert.equal(reviewJsonRes.code, 0, reviewJsonRes.stderr);
+		const reviewList = JSON.parse(reviewJsonRes.stdout) as Array<{
+			id: string;
+			is_cross_book: boolean;
+			source_document_title: string | null;
+			target_document_title: string | null;
+		}>;
+		assert.ok(reviewList.length >= 1);
+		assert.equal(reviewList[0]!.is_cross_book, true);
+		assert.ok(reviewList[0]!.source_document_title);
+		assert.ok(reviewList[0]!.target_document_title);
+
+		const reviewTextRes = await runCli(["graph", "review-links", "--cross-book"], dbPath);
+		assert.equal(reviewTextRes.code, 0);
+		assert.match(reviewTextRes.stdout, /\[OSTEP Book\]/);
+		assert.match(reviewTextRes.stdout, /\[CSAPP Book\]/);
+
+		const approveAllRes = await runCli(["graph", "approve-link", "--all"], dbPath);
+		assert.equal(approveAllRes.code, 0, approveAllRes.stderr);
+		assert.match(approveAllRes.stdout, /Approved \d+ link/);
+
+		const pendingAfterRes = await runCli(["graph", "review-links", "--json"], dbPath);
+		const pendingAfter = JSON.parse(pendingAfterRes.stdout) as unknown[];
+		assert.equal(pendingAfter.length, 0);
+
+		const ostepGraph = JSON.parse(
+			(await runCli(["graph", "show", "--doc", ostepIngest.document_id, "--json"], dbPath)).stdout,
+		) as { topics: Array<{ id: string; canonical_key: string }> };
+		const csappGraph = JSON.parse(
+			(await runCli(["graph", "show", "--doc", csappIngest.document_id, "--json"], dbPath)).stdout,
+		) as { topics: Array<{ id: string; canonical_key: string }> };
+
+		const ostepPt = ostepGraph.topics.find((t) => t.canonical_key === "page-tables")!;
+		const csappMlpt = csappGraph.topics.find((t) => t.canonical_key === "multi-level-page-tables")!;
+
+		const addLinkRes = await runCli(
+			[
+				"graph",
+				"add-link",
+				ostepPt.id,
+				csappMlpt.id,
+				"--type",
+				"deepens",
+				"--rationale",
+				"CSAPP shows hardware PTE bits",
+				"--json",
+			],
+			dbPath,
+		);
+		assert.equal(addLinkRes.code, 0, addLinkRes.stderr);
+		const addedLink = JSON.parse(addLinkRes.stdout) as { status: string; relation_type: string };
+		assert.equal(addedLink.status, "approved");
+		assert.equal(addedLink.relation_type, "deepens");
+
+		const crossShowRes = await runCli(["graph", "show", "--cross-book", "--json"], dbPath);
+		assert.equal(crossShowRes.code, 0, crossShowRes.stderr);
+		const crossShow = JSON.parse(crossShowRes.stdout) as {
+			topics: Array<{ id: string; document_id: string | null }>;
+			relations: Array<{ id: string; source_topic_id: string; target_topic_id: string }>;
+		};
+		assert.ok(crossShow.relations.length >= 2);
+		const docByTopic = new Map(crossShow.topics.map((t) => [t.id, t.document_id]));
+		for (const r of crossShow.relations) {
+			assert.notEqual(docByTopic.get(r.source_topic_id), docByTopic.get(r.target_topic_id));
+		}
+	} finally {
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
