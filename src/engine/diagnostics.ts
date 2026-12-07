@@ -2,6 +2,7 @@ import {
 	computeSkillRadar,
 	recommendNextTopics,
 	summarizeFsrsSchedule,
+	type Attempt,
 	type DueReviewEntry,
 	type StudyDiagnostics,
 } from "../core/index.ts";
@@ -30,6 +31,13 @@ export function getDiagnosticsReport(
 		}
 	}
 
+	const attemptsByTopic = new Map<string, Attempt[]>();
+	for (const att of attempts) {
+		const list = attemptsByTopic.get(att.topic_id);
+		if (list) list.push(att);
+		else attemptsByTopic.set(att.topic_id, [att]);
+	}
+
 	const radar = computeSkillRadar(goals, topics, topicDomains, masteryByTopic);
 	const { recommendations, bottlenecks } = recommendNextTopics({
 		topics,
@@ -37,6 +45,7 @@ export function getDiagnosticsReport(
 		relations,
 		masteryByTopic,
 		scheduleByTopic,
+		attemptsByTopic,
 		radar,
 		domainFilter: options.domainFilter,
 		limit: options.roadmapLimit ?? 5,

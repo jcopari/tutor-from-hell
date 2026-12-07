@@ -2,16 +2,25 @@
 import { createInterface } from "node:readline";
 import { stdin, stdout, stderr } from "node:process";
 import {
+	computeTopicMastery,
+	countStudyNeighbors,
 	createSchedule,
 	formatInterval,
 	preview,
+	recommendStudyMode,
 	summarizeFsrsSchedule,
 	type AiOutcome,
 	type RelationStatus,
 	type SelfRating,
 	type StudyModeId,
 } from "../core/index.ts";
-import { commitStudyAttempt, getDiagnosticsReport, listEnrichedRelations } from "../engine/index.ts";
+import {
+	buildProbePlan,
+	commitStudyAttempt,
+	extractUnresolvedGaps,
+	getDiagnosticsReport,
+	listEnrichedRelations,
+} from "../engine/index.ts";
 import { defaultDbPath, TutorStore } from "../store/sqlite.ts";
 
 interface JsonRpcRequest {
@@ -79,10 +88,12 @@ const TOOL_DEFINITIONS = [
 					enum: ["active_recall", "self_explanation", "interleaving", "practical_transfer"],
 				},
 				duration_ms: { type: "number" },
+				confidence_pre: { type: "number", enum: [1, 2, 3, 4] },
 				self_rating: { type: "number", enum: [1, 2, 3, 4] },
 				ai_outcome: { type: "string", enum: ["success", "partial", "fail"] },
 				ai_score: { type: "number", minimum: 0, maximum: 1 },
 				ai_feedback: { type: "string" },
+				missing_concepts: { type: "array", items: { type: "string" } },
 				prompt_text: { type: "string" },
 				user_response: { type: "string" },
 				notes: { type: "string" },
@@ -137,6 +148,20 @@ const TOOL_DEFINITIONS = [
 			additionalProperties: false,
 		},
 	},
+	{
+		name: "tfh_get_probe_plan",
+		description: "Build a foundational-first diagnostic probe plan over approved prerequisite ancestors of a target topic.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				topic_id: { type: "string", description: "Target topic ID to measure readiness for" },
+				include_consolidated: { type: "boolean", description: "Include already-consolidated prerequisites" },
+				max_steps: { type: "number", description: "Maximum number of probe steps (default 5)" },
+			},
+			required: ["topic_id"],
+			additionalProperties: false,
+		},
+	},
 ] as const;
 
 function writeResponse(payload: Record<string, unknown>): void {
@@ -177,26 +202,51 @@ function handleToolCall(store: TutorStore, name: string, args: Record<string, un
 			if (!topic) {
 				throw new Error(`Topic not found: ${topicId}`);
 			}
+			const topicAttempts = store.listAttempts({ topicId });
+			const topicRelations = store.listRelations({ topicId });
 			const sched = store.getAllSchedules().get(topicId);
+			const fsrs = sched ? summarizeFsrsSchedule(sched) : null;
+			const mastery = store.getAllMastery().get(topicId) ?? computeTopicMastery(topicId, topicAttempts);
+			const neighborCount = countStudyNeighbors(topicRelations).get(topicId) ?? 0;
+			const modeRec = recommendStudyMode({
+				mastery,
+				attempts: topicAttempts,
+				neighborCount,
+				fsrs,
+			});
 			return {
 				topic,
 				domains: store.listTopicDomains(topicId),
 				chunks: store.getChunksForTopic(topicId),
-				relations: store.listRelations({ topicId }),
-				mastery: store.getAllMastery().get(topicId) ?? null,
-				fsrs: sched ? summarizeFsrsSchedule(sched) : null,
-				recent_attempts: store.listAttempts({ topicId }).slice(-10),
+				relations: topicRelations,
+				mastery,
+				fsrs,
+				recommended_mode: modeRec.mode_id,
+				recommended_mode_reason: modeRec.reason,
+				unresolved_gaps: extractUnresolvedGaps(topicAttempts),
+				recent_attempts: topicAttempts.slice(-10),
 			};
 		}
 		case "tfh_record_attempt": {
+			const missingConcepts = Array.isArray(args.missing_concepts)
+				? args.missing_concepts.filter((x): x is string => typeof x === "string")
+				: undefined;
 			const res = commitStudyAttempt(store, {
 				topic_id: String(args.topic_id),
 				mode_id: String(args.mode_id) as StudyModeId,
 				duration_ms: Number(args.duration_ms),
+				confidence_pre:
+					args.confidence_pre === 1 ||
+					args.confidence_pre === 2 ||
+					args.confidence_pre === 3 ||
+					args.confidence_pre === 4
+						? (args.confidence_pre as SelfRating)
+						: null,
 				self_rating: Number(args.self_rating) as SelfRating,
 				ai_outcome: typeof args.ai_outcome === "string" ? (args.ai_outcome as AiOutcome) : null,
 				ai_score: typeof args.ai_score === "number" ? args.ai_score : null,
 				ai_feedback: typeof args.ai_feedback === "string" ? args.ai_feedback : null,
+				missing_concepts: missingConcepts,
 				prompt_text: typeof args.prompt_text === "string" ? args.prompt_text : null,
 				user_response: typeof args.user_response === "string" ? args.user_response : null,
 				notes: typeof args.notes === "string" ? args.notes : null,
@@ -247,6 +297,13 @@ function handleToolCall(store: TutorStore, name: string, args: Record<string, un
 				throw new Error("status must be 'approved' or 'rejected'");
 			}
 			return store.updateRelationStatus(relationId, status);
+		}
+		case "tfh_get_probe_plan": {
+			const topicId = String(args.topic_id || "");
+			return buildProbePlan(store, topicId, {
+				includeConsolidated: Boolean(args.include_consolidated),
+				maxSteps: typeof args.max_steps === "number" ? args.max_steps : undefined,
+			});
 		}
 		default:
 			throw new Error(`Unknown tool: ${name}`);

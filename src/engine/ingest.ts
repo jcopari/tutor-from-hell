@@ -226,13 +226,24 @@ export async function ingestBundleIntoStore(
 					chunk,
 					digest: [...digestMap.values()],
 				}),
+				{
+					validateJson: (parsed) =>
+						typeof parsed === "object" &&
+						parsed !== null &&
+						(Array.isArray((parsed as LlmChunkExtractionPayload).topics) ||
+							Array.isArray((parsed as LlmChunkExtractionPayload).relations))
+							? null
+							: 'Expected JSON object with "topics" and/or "relations" arrays.',
+				},
 			);
 
 			const sectionTopic = sectionTopicByRef.get(chunk.section_ref || doc.title) ?? rootTopic;
 			const localKeyToId = new Map<string, string>();
+			const validRawTopics = (Array.isArray(extracted.topics) ? extracted.topics : [])
+				.filter((t): t is LlmExtractedTopic => Boolean(t && typeof t.title === "string" && t.title.trim()))
+				.slice(0, 4);
 
-			for (const rawTopic of Array.isArray(extracted.topics) ? extracted.topics : []) {
-				if (!rawTopic || typeof rawTopic.title !== "string" || !rawTopic.title.trim()) continue;
+			for (const rawTopic of validRawTopics) {
 				const normalizedTitle = normalizeTopicTitle(rawTopic.title);
 				const rawKey =
 					typeof rawTopic.canonical_key === "string" && rawTopic.canonical_key.trim()
@@ -273,17 +284,25 @@ export async function ingestBundleIntoStore(
 					}
 				}
 
-				if (topic.id !== sectionTopic.id) {
-					store.addRelation({
-						source_topic_id: topic.id,
-						target_topic_id: sectionTopic.id,
-						relation_type: "part_of",
-						status: "approved",
-						confidence: 1.0,
-						evidence_chunk_id: chunk.id,
-						rationale: `Extracted from ${chunk.section_ref}`,
-					});
-					relationsCreated++;
+				if (topic.id !== sectionTopic.id && topic.id !== rootTopic.id) {
+					try {
+						store.addRelation({
+							source_topic_id: topic.id,
+							target_topic_id: sectionTopic.id,
+							relation_type: "part_of",
+							status: "approved",
+							confidence: 1.0,
+							evidence_chunk_id: chunk.id,
+							rationale: `Extracted from ${chunk.section_ref}`,
+						});
+						relationsCreated++;
+					} catch (err) {
+						if (err instanceof Error && err.message.includes("Cycle rejected")) {
+							cyclesRejected++;
+						} else {
+							throw err;
+						}
+					}
 				}
 			}
 
@@ -315,6 +334,9 @@ export async function ingestBundleIntoStore(
 					typeof rel.relation_type === "string"
 						? normalizeRelationType(rel.relation_type)
 						: "related_to";
+				if (relType === "part_of" && sourceId === rootTopic.id) {
+					continue;
+				}
 				try {
 					store.addRelation({
 						source_topic_id: sourceId,
@@ -369,17 +391,38 @@ export async function suggestCrossBookLinks(
 	llm: LlmProvider,
 	docAId: string,
 	docBId: string,
-): Promise<{ suggested_count: number; skipped_cycles: number; skipped_intrabook: number }> {
+): Promise<{
+	suggested_count: number;
+	skipped_cycles: number;
+	skipped_intrabook: number;
+	skipped_unknown: number;
+}> {
 	const docA = store.getDocument(docAId);
 	const docB = store.getDocument(docBId);
 	if (!docA || !docB) {
 		throw new Error(`Document not found: ${!docA ? docAId : docBId}`);
 	}
 
-	const topicsA = store.listTopics({ documentId: docAId });
-	const topicsB = store.listTopics({ documentId: docBId });
-	const idsA = new Set(topicsA.map((t) => t.id));
-	const idsB = new Set(topicsB.map((t) => t.id));
+	const rootKeyA = canonicalizeKey(docA.title);
+	const rootKeyB = canonicalizeKey(docB.title);
+	const allA = store.listTopics({ documentId: docAId });
+	const allB = store.listTopics({ documentId: docBId });
+	const topicsA = allA.filter((t) => t.canonical_key !== rootKeyA);
+	const topicsB = allB.filter((t) => t.canonical_key !== rootKeyB);
+
+	const idsA = new Set(allA.map((t) => t.id));
+	const idsB = new Set(allB.map((t) => t.id));
+	const keyToIdA = new Map(allA.map((t) => [t.canonical_key, t.id]));
+	const keyToIdB = new Map(allB.map((t) => [t.canonical_key, t.id]));
+
+	const resolveRef = (raw: unknown): string | null => {
+		if (typeof raw !== "string") return null;
+		const cleaned = raw.trim().replace(/^\[+|\]+$/g, "");
+		if (!cleaned) return null;
+		if (idsA.has(cleaned) || idsB.has(cleaned)) return cleaned;
+		const normKey = canonicalizeKey(cleaned);
+		return keyToIdA.get(normKey) ?? keyToIdB.get(normKey) ?? null;
+	};
 
 	const payload = await llm.chatJson<CrossBookLinksPayload>(
 		buildCrossBookLinkMessages({
@@ -388,16 +431,26 @@ export async function suggestCrossBookLinks(
 			docBTitle: docB.title,
 			topicsB,
 		}),
+		{
+			validateJson: (parsed) =>
+				typeof parsed === "object" &&
+				parsed !== null &&
+				Array.isArray((parsed as CrossBookLinksPayload).links)
+					? null
+					: 'Expected JSON object containing a "links" array.',
+		},
 	);
 
 	let suggestedCount = 0;
 	let skippedCycles = 0;
 	let skippedIntrabook = 0;
+	let skippedUnknown = 0;
 
 	for (const link of payload.links ?? []) {
-		const src = link.source_topic_id;
-		const tgt = link.target_topic_id;
-		if ((!idsA.has(src) && !idsB.has(src)) || (!idsA.has(tgt) && !idsB.has(tgt))) {
+		const src = resolveRef(link?.source_topic_id);
+		const tgt = resolveRef(link?.target_topic_id);
+		if (!src || !tgt) {
+			skippedUnknown++;
 			continue;
 		}
 		if (src === tgt) {
@@ -408,7 +461,10 @@ export async function suggestCrossBookLinks(
 			skippedIntrabook++;
 			continue;
 		}
-		const relType = normalizeRelationType(link.relation_type);
+		const relType =
+			typeof link.relation_type === "string"
+				? normalizeRelationType(link.relation_type)
+				: "related_to";
 		try {
 			store.addRelation({
 				source_topic_id: src,
@@ -428,7 +484,12 @@ export async function suggestCrossBookLinks(
 		}
 	}
 
-	return { suggested_count: suggestedCount, skipped_cycles: skippedCycles, skipped_intrabook: skippedIntrabook };
+	return {
+		suggested_count: suggestedCount,
+		skipped_cycles: skippedCycles,
+		skipped_intrabook: skippedIntrabook,
+		skipped_unknown: skippedUnknown,
+	};
 }
 
 /**

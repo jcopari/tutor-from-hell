@@ -4,18 +4,26 @@ import { parseArgs } from "node:util";
 import { exportForLearnHarness, importLearnHarnessGraph } from "../bridge/learnharness.ts";
 import { createLineReader, openExternalEditor, readMultilineAnswer } from "./input.ts";
 import {
+	computeTopicMastery,
+	countStudyNeighbors,
 	createSchedule,
 	DEFAULT_STUDY_MODES,
 	formatInterval,
 	preview,
+	recommendStudyMode,
+	summarizeFsrsSchedule,
 	type RelationStatus,
 	type RelationType,
 	type SelfRating,
 	type StudyModeId,
 } from "../core/index.ts";
 import {
+	buildProbePlan,
 	commitStudyAttempt,
+	diagnoseProbeOutcome,
 	evaluateStudyAnswer,
+	generateGoalCurriculum,
+	generateProbeChallenge,
 	generateStudyChallenge,
 	getDiagnosticsReport,
 	ingestBundleIntoStore,
@@ -44,8 +52,10 @@ Usage:
   tfh graph reject-link [<relation-id>...] [--all]
   tfh goals list [--json]
   tfh goals set <domain> <target_0_to_1> [weight] [label]
+  tfh goals plan <objective> [--domain <area>] [--target <0..1>] [--weight <n>] [--max-topics <n>] [--model <name>] [--no-think] [--json]
   tfh roadmap [--domain <area>] [--due] [--limit <n>] [--json]
-  tfh study [<topic-id>] [--mode active_recall|self_explanation|interleaving|practical_transfer] [--editor] [--delimiter <token>] [--model <name>] [--no-think]
+  tfh study [<topic-id>] [--mode auto|active_recall|self_explanation|interleaving|practical_transfer] [--blind] [--editor] [--delimiter <token>] [--model <name>] [--no-think]
+  tfh probe <topic-id> [--plan] [--all] [--max-steps <n>] [--model <name>] [--no-think] [--json]
   tfh stats [--topic <id>] [--json]
   tfh export-learnharness --out <dir> [--doc <id>] [--json]
   tfh import-learnharness <lh-data-dir> --domain <area> [--json]
@@ -475,6 +485,55 @@ async function main(): Promise<void> {
 				console.log(`Saved goal ${goal.domain_area}: target=${goal.target_level}, weight=${goal.weight}`);
 				return;
 			}
+			if (sub === "plan") {
+				const { values, positionals } = parseArgs({
+					args: subRest,
+					allowPositionals: true,
+					options: {
+						domain: { type: "string" },
+						target: { type: "string" },
+						weight: { type: "string" },
+						"max-topics": { type: "string" },
+						provider: { type: "string" },
+						model: { type: "string" },
+						"no-think": { type: "boolean" },
+						json: { type: "boolean" },
+					},
+				});
+				const objective = positionals.join(" ").trim();
+				if (!objective) {
+					throw new Error("Usage: tfh goals plan <objective> [--domain <area>] [--max-topics <n>]");
+				}
+				const llm = createProviderFromEnv({
+					provider: values.provider,
+					model: values.model,
+					think: values["no-think"] ? false : undefined,
+				});
+				const report = await generateGoalCurriculum(store, llm, {
+					objective,
+					domainArea: values.domain,
+					targetLevel: values.target ? Number(values.target) : undefined,
+					weight: values.weight ? Number(values.weight) : undefined,
+					maxTopics: values["max-topics"] ? Number(values["max-topics"]) : undefined,
+				});
+				if (values.json) {
+					console.log(JSON.stringify(report, null, 2));
+				} else {
+					console.log(`Planned goal curriculum '${report.domain_label}' (${report.domain_area}):`);
+					if (report.summary) console.log(`  ${report.summary}`);
+					console.log(
+						`  Topics: +${report.topics_created} created, ${report.topics_reused} reused | Prerequisites: ${report.relations_created} (cycles rejected: ${report.cycles_rejected})`,
+					);
+					if (report.recommended_resources.length > 0) {
+						console.log("  Suggested resources:");
+						for (const res of report.recommended_resources) {
+							console.log(`    - ${res}`);
+						}
+					}
+					console.log(`  Next: npm run tfh -- roadmap --domain ${report.domain_area}`);
+				}
+				return;
+			}
 			throw new Error(`Unknown goals subcommand: ${sub ?? "(none)"}`);
 		}
 
@@ -522,7 +581,7 @@ async function main(): Promise<void> {
 						? ` | fsrs=${rec.fsrs.is_due ? "DUE" : rec.fsrs.due_at.slice(0, 10)}`
 						: "";
 					console.log(
-						`${idx + 1}. ${rec.topic.title} (${rec.topic.id}) — priority=${rec.priority_score} | mastery=${Math.round(rec.mastery.overall_score * 100)}%${fsrsLabel} | ${rec.unlocked ? "UNLOCKED" : "BLOCKED"}`,
+						`${idx + 1}. ${rec.topic.title} (${rec.topic.id}) — priority=${rec.priority_score} | mastery=${Math.round(rec.mastery.overall_score * 100)}%${fsrsLabel} | mode=${rec.recommended_mode} | ${rec.unlocked ? "UNLOCKED" : "BLOCKED"}`,
 					);
 					for (const reason of rec.reasons) {
 						console.log(`   - ${reason}`);
@@ -541,14 +600,15 @@ async function main(): Promise<void> {
 					provider: { type: "string" },
 					model: { type: "string" },
 					"no-think": { type: "boolean" },
+					blind: { type: "boolean" },
 					editor: { type: "boolean" },
 					delimiter: { type: "string" },
 				},
 			});
-			const modeRaw = values.mode || "active_recall";
-			if (!isValidMode(modeRaw)) {
+			const modeRaw = values.mode || "auto";
+			if (modeRaw !== "auto" && !isValidMode(modeRaw)) {
 				throw new Error(
-					`Invalid mode '${modeRaw}'. Choose: ${DEFAULT_STUDY_MODES.map((m) => m.id).join(", ")}`,
+					`Invalid mode '${modeRaw}'. Choose: auto, ${DEFAULT_STUDY_MODES.map((m) => m.id).join(", ")}`,
 				);
 			}
 
@@ -562,24 +622,53 @@ async function main(): Promise<void> {
 				topicId = top.topic.id;
 			}
 
+			let selectedMode: StudyModeId;
+			if (modeRaw === "auto") {
+				const topicAttempts = store.listAttempts({ topicId });
+				const mastery = computeTopicMastery(topicId, topicAttempts);
+				const sched = store.getAllSchedules().get(topicId);
+				const fsrs = sched ? summarizeFsrsSchedule(sched) : null;
+				const neighborCount = countStudyNeighbors(store.listRelations({ topicId })).get(topicId) ?? 0;
+				const rec = recommendStudyMode({
+					mastery,
+					attempts: topicAttempts,
+					neighborCount,
+					fsrs,
+				});
+				selectedMode = rec.mode_id;
+				console.log(`Auto-selected mode: ${rec.mode_id} (${rec.reason})`);
+			} else {
+				selectedMode = modeRaw;
+			}
+
 			const llm = createProviderFromEnv({
 				provider: values.provider,
 				model: values.model,
 				think: values["no-think"] ? false : undefined,
 			});
-			const challenge = await generateStudyChallenge(store, llm, topicId, modeRaw);
+			const blindMode = Boolean(values.blind);
+			const challenge = await generateStudyChallenge(store, llm, topicId, selectedMode, {
+				blind: blindMode,
+			});
 
-			console.log(`\n=== Study Session: ${challenge.topic.title} [${challenge.mode_id}] ===`);
-			if (challenge.context_refs.length > 0) {
-				const ref = challenge.context_refs[0]!;
-				console.log(`Source: ${ref.section_ref} (pp. ${ref.page_start}-${ref.page_end})`);
+			if (blindMode) {
+				console.log(`\n=== Blind Study Session [${challenge.mode_id}] ===`);
+				console.log("Topic & source hidden until you submit your answer.");
+			} else {
+				console.log(`\n=== Study Session: ${challenge.topic.title} [${challenge.mode_id}] ===`);
+				if (challenge.context_refs.length > 0) {
+					const ref = challenge.context_refs[0]!;
+					console.log(`Source: ${ref.section_ref} (pp. ${ref.page_start}-${ref.page_end})`);
+				}
 			}
 			console.log(`\n${challenge.prompt}\n`);
 
-			const headerLines = [
-				`Topic: ${challenge.topic.title} [${challenge.mode_id}]`,
-				...challenge.prompt.split(/\r?\n/),
-			];
+			const headerLines = blindMode
+				? ["Blind Study Session", ...challenge.prompt.split(/\r?\n/)]
+				: [
+						`Topic: ${challenge.topic.title} [${challenge.mode_id}]`,
+						...challenge.prompt.split(/\r?\n/),
+					];
 			const reader = createLineReader(stdin, stdout);
 			try {
 				const startedAt = Date.now();
@@ -591,9 +680,26 @@ async function main(): Promise<void> {
 						});
 				const durationMs = Date.now() - startedAt;
 
+				const confStr =
+					(await reader.question(
+						"Pre-feedback confidence [1=Guessing, 2=Shaky, 3=Confident, 4=Certain] (Enter to skip): ",
+					)) ?? "";
+				const parsedConf = Number(confStr.trim());
+				const confidencePre: SelfRating | null =
+					parsedConf === 1 || parsedConf === 2 || parsedConf === 3 || parsedConf === 4
+						? parsedConf
+						: null;
+
 				console.log("\nEvaluating with AI rubric...");
 				const evaluation = await evaluateStudyAnswer(store, llm, challenge, userResponse);
 
+				if (blindMode) {
+					console.log(`\nRevealed topic: ${challenge.topic.title} (${challenge.topic.id})`);
+					if (challenge.context_refs.length > 0) {
+						const ref = challenge.context_refs[0]!;
+						console.log(`Source: ${ref.section_ref} (pp. ${ref.page_start}-${ref.page_end})`);
+					}
+				}
 				console.log(
 					`\nAI Outcome: ${evaluation.ai_outcome.toUpperCase()} (score=${Math.round(evaluation.ai_score * 100)}%, time=${(durationMs / 1000).toFixed(1)}s)`,
 				);
@@ -608,6 +714,11 @@ async function main(): Promise<void> {
 				const nowMs = Date.now();
 				const currentSched = store.getAllSchedules().get(challenge.topic.id) ?? createSchedule(nowMs);
 				const intervals = preview(currentSched, nowMs);
+				if (evaluation.ai_outcome === "fail" || evaluation.ai_outcome === "partial") {
+					console.log(
+						`Note: AI outcome '${evaluation.ai_outcome}' caps FSRS scheduling at ${evaluation.ai_outcome === "fail" ? "1 (Again)" : "2 (Hard)"} regardless of self-rating.`,
+					);
+				}
 				const ratingStr =
 					(await reader.question(
 						`\nSelf-rating [1=Again (${formatInterval(intervals[1], nowMs)}), 2=Hard (${formatInterval(intervals[2], nowMs)}), 3=Good (${formatInterval(intervals[3], nowMs)}), 4=Easy (${formatInterval(intervals[4], nowMs)})]: `,
@@ -624,10 +735,12 @@ async function main(): Promise<void> {
 					topic_id: challenge.topic.id,
 					mode_id: challenge.mode_id,
 					duration_ms: durationMs,
+					confidence_pre: confidencePre,
 					self_rating: selfRating,
 					ai_outcome: evaluation.ai_outcome,
 					ai_score: evaluation.ai_score,
 					ai_feedback: evaluation.feedback,
+					missing_concepts: evaluation.missing_concepts,
 					prompt_text: challenge.prompt,
 					user_response: userResponse,
 					notes: notes.trim() || null,
@@ -650,6 +763,137 @@ async function main(): Promise<void> {
 			} finally {
 				reader.close();
 			}
+			return;
+		}
+
+		if (cmd === "probe") {
+			const { values, positionals } = parseArgs({
+				args: rest,
+				allowPositionals: true,
+				options: {
+					plan: { type: "boolean" },
+					all: { type: "boolean" },
+					"max-steps": { type: "string" },
+					provider: { type: "string" },
+					model: { type: "string" },
+					"no-think": { type: "boolean" },
+					json: { type: "boolean" },
+				},
+			});
+			const topicId = positionals[0];
+			if (!topicId) {
+				throw new Error("Usage: tfh probe <topic-id> [--plan] [--all] [--max-steps <n>]");
+			}
+			const maxSteps = values["max-steps"] ? Number(values["max-steps"]) : undefined;
+			const plan = buildProbePlan(store, topicId, {
+				includeConsolidated: Boolean(values.all),
+				maxSteps,
+			});
+
+			if (values.plan) {
+				if (values.json) {
+					console.log(JSON.stringify(plan, null, 2));
+				} else if (plan.steps.length === 0) {
+					console.log(
+						`No pending prerequisites to probe for '${plan.target_topic.title}' (ancestors=${plan.ancestors_total}).`,
+					);
+				} else {
+					console.log(`Diagnostic probe plan for '${plan.target_topic.title}' (${plan.steps.length} step(s)):`);
+					for (const [idx, step] of plan.steps.entries()) {
+						console.log(
+							`${idx + 1}. ${step.topic.title} (${step.topic.id}) [depth=${step.depth_from_target}] — ${step.reason}`,
+						);
+					}
+				}
+				return;
+			}
+
+			if (plan.steps.length === 0) {
+				const diag = diagnoseProbeOutcome([], plan.target_topic);
+				console.log(
+					values.json
+						? JSON.stringify({ ...diag, plan }, null, 2)
+						: `Diagnostic result: READY for '${plan.target_topic.title}' (${plan.target_topic.id})! Run: tfh study ${plan.target_topic.id}`,
+				);
+				return;
+			}
+
+			const llm = createProviderFromEnv({
+				provider: values.provider,
+				model: values.model,
+				think: values["no-think"] ? false : undefined,
+			});
+
+			const evaluatedSteps: Array<{
+				topic: (typeof plan.steps)[number]["topic"];
+				ai_outcome: "success" | "partial" | "fail";
+				ai_score: number;
+			}> = [];
+			const reader = createLineReader(stdin, stdout);
+			try {
+				for (const [idx, step] of plan.steps.entries()) {
+					console.log(
+						`\n--- Probe ${idx + 1}/${plan.steps.length}: ${step.topic.title} (prerequisite for ${plan.target_topic.title}) ---`,
+					);
+					const challenge = await generateProbeChallenge(store, llm, step.topic.id, plan.target_topic);
+					console.log(`\n${challenge.prompt}\n`);
+
+					const startedAt = Date.now();
+					const userResponse = await readMultilineAnswer(reader);
+					const durationMs = Date.now() - startedAt;
+
+					const confStr =
+						(await reader.question(
+							"Pre-feedback confidence [1=Guessing, 2=Shaky, 3=Confident, 4=Certain] (Enter to skip): ",
+						)) ?? "";
+					const parsedConf = Number(confStr.trim());
+					const confidencePre: SelfRating | null =
+						parsedConf === 1 || parsedConf === 2 || parsedConf === 3 || parsedConf === 4
+							? parsedConf
+							: null;
+
+					const evaluation = await evaluateStudyAnswer(store, llm, challenge, userResponse);
+					const autoRating: SelfRating =
+						evaluation.ai_outcome === "success" ? 3 : evaluation.ai_outcome === "partial" ? 2 : 1;
+
+					commitStudyAttempt(store, {
+						topic_id: step.topic.id,
+						mode_id: "active_recall",
+						duration_ms: durationMs,
+						confidence_pre: confidencePre,
+						self_rating: autoRating,
+						ai_outcome: evaluation.ai_outcome,
+						ai_score: evaluation.ai_score,
+						ai_feedback: evaluation.feedback,
+						missing_concepts: evaluation.missing_concepts,
+						prompt_text: challenge.prompt,
+						user_response: userResponse,
+					});
+
+					console.log(
+						`Probe outcome: ${evaluation.ai_outcome.toUpperCase()} (${Math.round(evaluation.ai_score * 100)}%) — ${evaluation.feedback}`,
+					);
+					evaluatedSteps.push({
+						topic: step.topic,
+						ai_outcome: evaluation.ai_outcome,
+						ai_score: evaluation.ai_score,
+					});
+
+					const diag = diagnoseProbeOutcome(evaluatedSteps, plan.target_topic);
+					if (diag.status === "gap_found") {
+						console.log(
+							`\nDiagnostic result: GAP FOUND at '${step.topic.title}' (${step.topic.id}). Study it first: tfh study ${step.topic.id}`,
+						);
+						return;
+					}
+				}
+			} finally {
+				reader.close();
+			}
+
+			console.log(
+				`\nDiagnostic result: READY for '${plan.target_topic.title}' (${plan.target_topic.id})! Run: tfh study ${plan.target_topic.id}`,
+			);
 			return;
 		}
 

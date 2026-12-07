@@ -2,3 +2,5 @@ export * from "./prompts.ts";
 export * from "./ingest.ts";
 export * from "./study.ts";
 export * from "./diagnostics.ts";
+export * from "./probe.ts";
+export * from "./curriculum.ts";

@@ -43,6 +43,11 @@ const UPPERCASE_ACRONYMS = new Set([
 	"posix",
 	"unix",
 	"id",
+	"ssa",
+	"ast",
+	"ir",
+	"dag",
+	"fsrs",
 ]);
 
 const MINOR_TITLE_WORDS = new Set(["in", "of", "on", "to", "for", "and", "the", "a", "an", "by", "with"]);
@@ -91,14 +96,14 @@ export interface PrereqEdgeLike {
 }
 
 /**
- * Check whether adding a `prerequisite_of` edge (source -> target) introduces a cycle
- * among non-rejected prerequisite edges.
- * Semantics: `source_topic_id` is a prerequisite of `target_topic_id`.
+ * Check whether adding an acyclic hierarchy/dependency edge (`prerequisite_of` or `part_of`)
+ * introduces a cycle among non-rejected edges of that same relation type.
  */
-export function wouldCreatePrerequisiteCycle(
+export function wouldCreateRelationCycle(
 	edges: ReadonlyArray<PrereqEdgeLike>,
 	sourceId: string,
 	targetId: string,
+	relationType: RelationType = "prerequisite_of",
 ): boolean {
 	if (sourceId === targetId) {
 		return true;
@@ -106,7 +111,7 @@ export function wouldCreatePrerequisiteCycle(
 
 	const adj = new Map<string, string[]>();
 	for (const edge of edges) {
-		if (edge.relation_type !== "prerequisite_of" || edge.status === "rejected") {
+		if (edge.relation_type !== relationType || edge.status === "rejected") {
 			continue;
 		}
 		const list = adj.get(edge.source_topic_id);
@@ -139,6 +144,19 @@ export function wouldCreatePrerequisiteCycle(
 		}
 	}
 	return false;
+}
+
+/**
+ * Check whether adding a `prerequisite_of` edge (source -> target) introduces a cycle
+ * among non-rejected prerequisite edges.
+ * Semantics: `source_topic_id` is a prerequisite of `target_topic_id`.
+ */
+export function wouldCreatePrerequisiteCycle(
+	edges: ReadonlyArray<PrereqEdgeLike>,
+	sourceId: string,
+	targetId: string,
+): boolean {
+	return wouldCreateRelationCycle(edges, sourceId, targetId, "prerequisite_of");
 }
 
 /**
@@ -279,14 +297,57 @@ const CROSS_BOOK_STOPWORDS = new Set([
 	"introduction",
 	"overview",
 	"part",
+	"handling",
+	"basic",
+	"using",
+	"structure",
+	"analysis",
+	"example",
+	"end",
+	"issue",
+	"solution",
+	"cost",
+	"size",
+	"rate",
+	"measurement",
+	"symbol",
+	"integration",
+	"faster",
+	"smaller",
+	"intro",
 ]);
+
+function stemToken(tok: string): string {
+	if (tok.length > 4 && tok.endsWith("ies")) {
+		return tok.slice(0, -3) + "y";
+	}
+	if (
+		tok.length > 4 &&
+		(tok.endsWith("sses") || tok.endsWith("shes") || tok.endsWith("xes"))
+	) {
+		return tok.slice(0, -2);
+	}
+	if (
+		tok.length > 3 &&
+		tok.endsWith("s") &&
+		!tok.endsWith("ss") &&
+		!tok.endsWith("us") &&
+		!tok.endsWith("is")
+	) {
+		return tok.slice(0, -1);
+	}
+	return tok;
+}
 
 function extractTopicTokens(title: string, canonicalKey: string): string[] {
 	const parts = [canonicalizeKey(canonicalKey), canonicalizeKey(title)];
 	const seen = new Set<string>();
 	for (const part of parts) {
-		for (const tok of part.split("-")) {
-			if (tok.length < 2 || CROSS_BOOK_STOPWORDS.has(tok)) continue;
+		for (const rawTok of part.split("-")) {
+			const tok = stemToken(rawTok);
+			if (tok.length < 2 || CROSS_BOOK_STOPWORDS.has(tok) || CROSS_BOOK_STOPWORDS.has(rawTok)) {
+				continue;
+			}
 			seen.add(tok);
 		}
 	}
@@ -324,6 +385,11 @@ export function findCrossBookCandidates(
 		for (const entryB of tokensB) {
 			if (a.id === entryB.topic.id || entryB.tokens.length === 0) continue;
 			const setB = new Set(entryB.tokens);
+			const aHit = setA.has("hit") && !setA.has("miss");
+			const aMiss = setA.has("miss") && !setA.has("hit");
+			const bHit = setB.has("hit") && !setB.has("miss");
+			const bMiss = setB.has("miss") && !setB.has("hit");
+			if ((aHit && bMiss) || (aMiss && bHit)) continue;
 			const matched = tokA.filter((t) => setB.has(t)).sort();
 			if (matched.length === 0) continue;
 
@@ -362,4 +428,43 @@ export function findCrossBookCandidates(
 	});
 
 	return candidates.slice(0, maxLinks);
+}
+
+/**
+ * Collect strict prerequisite ancestors of `targetTopicId` over approved `prerequisite_of` edges,
+ * ordered foundational-first via topological sort.
+ */
+export function collectPrerequisiteAncestors(
+	targetTopicId: string,
+	edges: ReadonlyArray<PrereqEdgeLike>,
+): string[] {
+	const reverseAdj = new Map<string, string[]>();
+	const approvedEdges: PrereqEdgeLike[] = [];
+	for (const edge of edges) {
+		if (edge.relation_type !== "prerequisite_of" || edge.status !== "approved") continue;
+		if (edge.source_topic_id === edge.target_topic_id) continue;
+		approvedEdges.push(edge);
+		const list = reverseAdj.get(edge.target_topic_id);
+		if (list) list.push(edge.source_topic_id);
+		else reverseAdj.set(edge.target_topic_id, [edge.source_topic_id]);
+	}
+
+	const ancestors = new Set<string>();
+	const queue: string[] = [...(reverseAdj.get(targetTopicId) ?? [])];
+	while (queue.length > 0) {
+		const curr = queue.shift()!;
+		if (curr === targetTopicId || ancestors.has(curr)) continue;
+		ancestors.add(curr);
+		for (const parent of reverseAdj.get(curr) ?? []) {
+			if (!ancestors.has(parent) && parent !== targetTopicId) {
+				queue.push(parent);
+			}
+		}
+	}
+
+	if (ancestors.size === 0) return [];
+	const subEdges = approvedEdges.filter(
+		(e) => ancestors.has(e.source_topic_id) && ancestors.has(e.target_topic_id),
+	);
+	return topologicalSortTopics([...ancestors], subEdges);
 }

@@ -71,6 +71,12 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 		document_id: "doc_ostep",
 	});
 	store.addTopicDomain(overdueTopic.id, "operating_systems", 1.0);
+	store.addRelation({
+		source_topic_id: overdueTopic.id,
+		target_topic_id: topic.id,
+		relation_type: "prerequisite_of",
+		status: "approved",
+	});
 	store.recordAttempt({
 		topic_id: overdueTopic.id,
 		mode_id: "active_recall",
@@ -136,10 +142,11 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 
 		const listRes = await rpc(3, "tools/list");
 		const tools = (listRes.result as { tools: Array<{ name: string }> }).tools;
-		assert.equal(tools.length, 9);
+		assert.equal(tools.length, 10);
 		assert.ok(tools.some((t) => t.name === "tfh_get_due_reviews"));
 		assert.ok(tools.some((t) => t.name === "tfh_list_pending_links"));
 		assert.ok(tools.some((t) => t.name === "tfh_review_link"));
+		assert.ok(tools.some((t) => t.name === "tfh_get_probe_plan"));
 
 		const radarRes = await rpc(4, "tools/call", { name: "tfh_get_radar", arguments: {} });
 		const radarParsed = JSON.parse(
@@ -164,10 +171,22 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 		});
 		const ctxParsed = JSON.parse(
 			(ctxRes.result as { content: Array<{ text: string }> }).content[0]!.text,
-		) as { topic: { id: string }; domains: Array<{ domain_area: string }>; fsrs: { is_due: boolean } | null };
+		) as {
+			topic: { id: string };
+			domains: Array<{ domain_area: string }>;
+			fsrs: { is_due: boolean } | null;
+			recommended_mode: string;
+			recommended_mode_reason: string;
+		};
 		assert.equal(ctxParsed.topic.id, "top_ostep_lde");
 		assert.equal(ctxParsed.domains[0]!.domain_area, "operating_systems");
 		assert.equal(ctxParsed.fsrs?.is_due, true);
+		assert.ok(
+			["active_recall", "self_explanation", "interleaving", "practical_transfer"].includes(
+				ctxParsed.recommended_mode,
+			),
+		);
+		assert.ok(ctxParsed.recommended_mode_reason.length > 0);
 
 		const dueRes = await rpc(13, "tools/call", {
 			name: "tfh_get_due_reviews",
@@ -203,16 +222,28 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 				topic_id: "top_ostep_paging",
 				mode_id: "practical_transfer",
 				duration_ms: 9500,
+				confidence_pre: 4,
 				self_rating: 3,
-				ai_outcome: "success",
-				ai_score: 0.85,
+				ai_outcome: "partial",
+				ai_score: 0.7,
+				missing_concepts: ["TLB shootdown"],
 				notes: "Implemented 2-level page walk simulation",
 			},
 		});
 		const recordParsed = JSON.parse(
 			(recordRes.result as { content: Array<{ text: string }> }).content[0]!.text,
-		) as { mastery: { attempt_count: number } };
+		) as { attempt: { confidence_pre: number | null }; mastery: { attempt_count: number } };
 		assert.equal(recordParsed.mastery.attempt_count, 1);
+		assert.equal(recordParsed.attempt.confidence_pre, 4);
+
+		const pagingCtxRes = await rpc(18, "tools/call", {
+			name: "tfh_get_topic_context",
+			arguments: { topic_id: "top_ostep_paging" },
+		});
+		const pagingCtx = JSON.parse(
+			(pagingCtxRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+		) as { unresolved_gaps: string[] };
+		assert.deepEqual(pagingCtx.unresolved_gaps, ["TLB shootdown"]);
 
 		const statsRes = await rpc(9, "tools/call", { name: "tfh_get_stats", arguments: {} });
 		const statsParsed = JSON.parse(
@@ -259,6 +290,16 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 			arguments: { relation_id: "rel_missing", status: "approved" },
 		});
 		assert.equal((missingReviewRes.result as { isError: boolean }).isError, true);
+
+		const probePlanRes = await rpc(19, "tools/call", {
+			name: "tfh_get_probe_plan",
+			arguments: { topic_id: "top_ostep_paging" },
+		});
+		const probePlanParsed = JSON.parse(
+			(probePlanRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+		) as { steps: Array<{ topic: { id: string } }> };
+		assert.equal(probePlanParsed.steps.length, 1);
+		assert.equal(probePlanParsed.steps[0]!.topic.id, "top_ostep_lde");
 
 		// Error cases
 		const parseErr = await rawLine("{not json");

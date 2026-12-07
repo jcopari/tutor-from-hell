@@ -116,10 +116,12 @@ export interface Attempt {
 	mode_id: StudyModeId;
 	timestamp: string;
 	duration_ms: number;
+	confidence_pre?: SelfRating | null;
 	self_rating: SelfRating;
 	ai_outcome: AiOutcome | null;
 	ai_score: number | null;
 	ai_feedback: string | null;
+	missing_concepts?: string[];
 	prompt_text: string | null;
 	user_response: string | null;
 	notes: string | null;
@@ -162,12 +164,15 @@ export interface TopicFsrsSummary {
 	lapses: number;
 	stability: number;
 	difficulty: number;
+	retrievability: number;
 }
 
 export interface RoadmapRecommendation {
 	topic: Topic;
 	mastery: TopicMastery;
 	fsrs: TopicFsrsSummary | null;
+	recommended_mode: StudyModeId;
+	recommended_mode_reason: string;
 	priority_score: number;
 	unlocked: boolean;
 	blocking_prerequisites: string[];
