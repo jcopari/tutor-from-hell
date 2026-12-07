@@ -27,12 +27,14 @@ export function buildChunkExtractionMessages(params: {
 			content:
 				"You are a precision technical curriculum architect building a knowledge graph from a textbook chunk.\n" +
 				"Rules:\n" +
-				"1. Extract ONLY genuinely study-worthy technical concepts (mechanisms, invariants, algorithms, abstractions) — never trivial nouns or meta-commentary.\n" +
-				"2. Reuse an existing canonical_key from THE GRAPH SO FAR whenever a concept already exists, instead of inventing a synonym.\n" +
-				"3. Every topic and relation MUST be grounded in the provided chunk text.\n" +
-				"4. Use relation_type strictly from: prerequisite_of, part_of, related_to, contrasts_with, deepens.\n" +
-				"5. In prerequisite_of, source_key is a prerequisite of target_key (source must be understood before target).\n" +
-				"6. Return valid JSON ONLY matching:\n" +
+				"1. Extract at most 2-3 core study-worthy technical concepts per chunk (mechanisms, invariants, algorithms, abstractions). Fold individual struct/register bit fields, minor variations, and specific code/simulator flags into the parent concept's summary rather than creating separate topics.\n" +
+				"2. Return { \"topics\": [], \"relations\": [] } if the chunk is purely homework exercises, CLI simulator usage, bibliographic notes, or summary boilerplate.\n" +
+				"3. title MUST be human-readable Title Case (e.g. 'Limited Direct Execution', never snake_case like 'limited_direct_execution').\n" +
+				"4. Reuse an existing canonical_key from THE GRAPH SO FAR whenever a concept (or close synonym like 'TLB Miss' vs 'Handling TLB Misses') already exists.\n" +
+				"5. Every topic and relation MUST be grounded in the provided chunk text.\n" +
+				"6. Prefer directional edges (`prerequisite_of`, `deepens`, `contrasts_with`) over generic `related_to`. Whenever a concept in THE GRAPH SO FAR or earlier in this chunk must be understood first, emit `prerequisite_of` (`source_key` -> `target_key`).\n" +
+				"7. Valid relation_type values: prerequisite_of, part_of, related_to, contrasts_with, deepens. Never make a chapter or book title a `part_of` source.\n" +
+				"8. Return valid JSON ONLY matching:\n" +
 				'{\n  "topics": [{ "title": string, "canonical_key": string, "summary": string, "domains": string[] }],\n' +
 				'  "relations": [{ "source_key": string, "target_key": string, "relation_type": string, "confidence": number, "rationale": string }]\n}',
 		},
@@ -56,17 +58,21 @@ export function buildCrossBookLinkMessages(params: {
 	topicsB: ReadonlyArray<Topic>;
 }): ChatMessage[] {
 	const fmt = (topics: ReadonlyArray<Topic>) =>
-		topics.map((t) => `- id=${t.id} | key=${t.canonical_key} | title=${t.title} | summary=${t.summary}`).join("\n");
+		topics
+			.slice(0, 60)
+			.map((t) => `- [${t.id}] ${t.title} — ${(t.summary || "").slice(0, 140)}`)
+			.join("\n");
 
 	return [
 		{
 			role: "system",
 			content:
 				"You connect concepts across two technical books into a unified study graph.\n" +
-				"Propose only high-signal cross-book edges between Book A topics and Book B topics.\n" +
+				"Propose high-signal cross-book edges between Book A topics and Book B topics (ideally 3 to 15 pairs).\n" +
+				"Every link MUST use exact IDs (e.g. 'top_...') connecting one topic from Book A with one topic from Book B (never two topics from the same book).\n" +
 				"Valid relation_type: related_to, contrasts_with, deepens, prerequisite_of.\n" +
-				"Return valid JSON ONLY matching:\n" +
-				'{\n  "links": [{ "source_topic_id": string, "target_topic_id": string, "relation_type": string, "confidence": number, "rationale": string }]\n}',
+				"Return ONE JSON object with a 'links' array ONLY (do NOT return a single topic object):\n" +
+				'{\n  "links": [\n    { "source_topic_id": "top_from_a", "target_topic_id": "top_from_b", "relation_type": "deepens", "confidence": 0.9, "rationale": "short reason" }\n  ]\n}',
 		},
 		{
 			role: "user",
@@ -94,6 +100,8 @@ export function buildStudyChallengeMessages(params: {
 	chunks: ReadonlyArray<Chunk>;
 	neighbors: ReadonlyArray<{ title: string; relation_type: string; summary: string }>;
 	recentAttempts: ReadonlyArray<Attempt>;
+	unresolvedGaps?: ReadonlyArray<string>;
+	blind?: boolean;
 }): ChatMessage[] {
 	const chunkBlock =
 		params.chunks.length > 0
@@ -119,13 +127,23 @@ export function buildStudyChallengeMessages(params: {
 					.join("\n")
 			: "(no prior attempts)";
 
+	const gapBlock =
+		params.unresolvedGaps && params.unresolvedGaps.length > 0
+			? `Unresolved Missing Concepts to Target:\n${params.unresolvedGaps.map((g) => `- ${g}`).join("\n")}\n\n`
+			: "";
+
+	const blindInstruction = params.blind
+		? "BLIND PRACTICE MODE: Do NOT mention the topic title verbatim or give away its textbook name in the question prompt. Present a scenario, symptom, or mechanism question where the learner must identify and apply the underlying concept unprompted.\n"
+		: "";
+
 	return [
 		{
 			role: "system",
 			content:
 				"You are a rigorous technical tutor grounded in primary textbook evidence.\n" +
 				`${MODE_INSTRUCTIONS[params.modeId]}\n` +
-				"Do NOT reveal the answer in the prompt. Target prior mistakes if any exist.\n" +
+				blindInstruction +
+				"Do NOT reveal the answer in the prompt. Prioritize probing any Unresolved Missing Concepts listed below instead of repeating already-mastered basics.\n" +
 				"Return valid JSON ONLY matching:\n" +
 				'{\n  "prompt": string,\n  "expected_points": string[]\n}',
 		},
@@ -134,6 +152,7 @@ export function buildStudyChallengeMessages(params: {
 			content:
 				`Target Topic: ${params.topic.title}\n` +
 				`Summary: ${params.topic.summary || "(none)"}\n\n` +
+				gapBlock +
 				`Related Graph Neighbors:\n${neighborBlock}\n\n` +
 				`Recent Learner History:\n${historyBlock}\n\n` +
 				`Source Textbook Evidence:\n${chunkBlock}`,
@@ -175,6 +194,80 @@ export function buildEvaluationMessages(params: {
 				`Expected Key Points:\n${params.expectedPoints.map((p) => `- ${p}`).join("\n") || "- Core mechanism"}\n\n` +
 				`Learner's Answer:\n"""\n${params.userResponse}\n"""\n\n` +
 				`Textbook Reference:\n${chunkBlock}`,
+		},
+	];
+}
+
+export function buildProbeQuestionMessages(params: {
+	stepTopic: Topic;
+	targetTopic: Topic;
+	chunks: ReadonlyArray<Chunk>;
+}): ChatMessage[] {
+	const chunkBlock =
+		params.chunks.length > 0
+			? params.chunks
+					.slice(0, 2)
+					.map((c) => `[${c.section_ref}, pp. ${c.page_start}-${c.page_end}]\n${c.content}`)
+					.join("\n\n---\n\n")
+			: "(No source chunks linked yet; rely on topic title and summary.)";
+
+	return [
+		{
+			role: "system",
+			content:
+				"You are a concise diagnostic tutor measuring prerequisite readiness.\n" +
+				"Ask ONE short, sharp diagnostic question on the Prerequisite Topic specifically testing the mechanism required to understand the Target Topic.\n" +
+				"Do NOT reveal the answer.\n" +
+				"Return valid JSON ONLY matching:\n" +
+				'{\n  "prompt": string,\n  "expected_points": string[]\n}',
+		},
+		{
+			role: "user",
+			content:
+				`Prerequisite Topic: ${params.stepTopic.title}\n` +
+				`Prerequisite Summary: ${params.stepTopic.summary || "(none)"}\n` +
+				`Target Goal Topic: ${params.targetTopic.title}\n\n` +
+				`Source Textbook Evidence:\n${chunkBlock}`,
+		},
+	];
+}
+
+export function buildGoalCurriculumMessages(params: {
+	objective: string;
+	domainArea?: string;
+	maxTopics: number;
+	existingTopics: ReadonlyArray<{ canonical_key: string; title: string }>;
+}): ChatMessage[] {
+	const existingBlock =
+		params.existingTopics.length > 0
+			? params.existingTopics
+					.slice(-40)
+					.map((t) => `- ${t.canonical_key} (${t.title})`)
+					.join("\n")
+			: "(none yet)";
+
+	return [
+		{
+			role: "system",
+			content:
+				"You are a universal curriculum architect designing a structured prerequisite learning roadmap for ANY field of knowledge.\n" +
+				"Rules:\n" +
+				`1. Propose at most ${params.maxTopics} high-leverage study topics ordered from foundational principles to the target objective.\n` +
+				"2. Reuse an existing canonical_key from EXISTING TOPICS whenever a concept already exists.\n" +
+				"3. title MUST be clear Title Case (never snake_case). domain_area MUST be concise snake_case.\n" +
+				"4. prerequisites MUST form an acyclic DAG: source_key must be learned before target_key.\n" +
+				"5. Suggest primary authoritative resources (textbooks, docs, papers, or exercises) per topic.\n" +
+				"6. Return valid JSON ONLY matching:\n" +
+				'{\n  "domain_area": string,\n  "domain_label": string,\n  "summary": string,\n  "topics": [{ "title": string, "canonical_key": string, "summary": string, "recommended_resources": string[] }],\n' +
+				'  "prerequisites": [{ "source_key": string, "target_key": string, "rationale": string }]\n}',
+		},
+		{
+			role: "user",
+			content:
+				`Learning Objective: ${params.objective}\n` +
+				(params.domainArea ? `Preferred domain_area: ${params.domainArea}\n` : "") +
+				`Max Topics: ${params.maxTopics}\n\n` +
+				`EXISTING TOPICS IN GRAPH:\n${existingBlock}`,
 		},
 	];
 }

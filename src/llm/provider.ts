@@ -9,6 +9,8 @@ export interface ChatOptions {
 	temperature?: number;
 	jsonMode?: boolean;
 	timeoutMs?: number;
+	think?: boolean;
+	validateJson?: (parsed: unknown) => string | null;
 }
 
 export interface LlmHealthResult {
@@ -33,7 +35,7 @@ export interface LlmProvider {
  * Extract JSON object/array from raw model text, stripping markdown fences if present.
  */
 export function extractJsonString(raw: string): string {
-	const trimmed = raw.trim();
+	const trimmed = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
 	const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
 	if (fenced?.[1]) {
 		return fenced[1].trim();
@@ -52,8 +54,19 @@ export function extractJsonString(raw: string): string {
 	return trimmed;
 }
 
+function parseAndValidate<T>(raw: string, validateJson?: (parsed: unknown) => string | null): T {
+	const parsed = JSON.parse(extractJsonString(raw)) as unknown;
+	if (validateJson) {
+		const schemaErr = validateJson(parsed);
+		if (schemaErr) {
+			throw new Error(`JSON schema mismatch: ${schemaErr}`);
+		}
+	}
+	return parsed as T;
+}
+
 /**
- * Execute chat() expecting JSON and perform one automatic repair turn if parsing fails.
+ * Execute chat() expecting JSON and perform one automatic repair turn if parsing or schema validation fails.
  */
 export async function chatJsonWithRepair<T>(
 	provider: LlmProvider,
@@ -62,7 +75,7 @@ export async function chatJsonWithRepair<T>(
 ): Promise<T> {
 	const firstRaw = await provider.chat(messages, { ...opts, jsonMode: true });
 	try {
-		return JSON.parse(extractJsonString(firstRaw)) as T;
+		return parseAndValidate<T>(firstRaw, opts?.validateJson);
 	} catch (firstErr) {
 		const repairPrompt: ChatMessage[] = [
 			...messages,
@@ -70,8 +83,8 @@ export async function chatJsonWithRepair<T>(
 			{
 				role: "user",
 				content:
-					`Your previous response was not valid JSON (${firstErr instanceof Error ? firstErr.message : String(firstErr)}). ` +
-					"Return ONLY valid JSON matching the requested schema, with no extra prose or markdown.",
+					`Your previous response did not match the required JSON schema (${firstErr instanceof Error ? firstErr.message : String(firstErr)}). ` +
+					"Return ONLY valid JSON matching the exact requested schema keys, with no extra prose or markdown.",
 			},
 		];
 		const repairedRaw = await provider.chat(repairPrompt, {
@@ -79,6 +92,6 @@ export async function chatJsonWithRepair<T>(
 			jsonMode: true,
 			temperature: 0,
 		});
-		return JSON.parse(extractJsonString(repairedRaw)) as T;
+		return parseAndValidate<T>(repairedRaw, opts?.validateJson);
 	}
 }

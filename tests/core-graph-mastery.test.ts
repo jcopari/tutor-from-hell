@@ -2,13 +2,24 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
 	canonicalizeKey,
+	collectPrerequisiteAncestors,
 	computeSkillRadar,
 	computeTopicMastery,
+	createSchedule,
 	DEFAULT_CAREER_GOALS,
+	findCrossBookCandidates,
+	isFrontMatterSection,
+	normalizeTopicTitle,
+	rate,
 	recommendNextTopics,
+	recommendStudyMode,
+	replayScheduleFromAttempts,
+	summarizeFsrsSchedule,
 	topologicalSortTopics,
 	wouldCreatePrerequisiteCycle,
+	wouldCreateRelationCycle,
 	type Attempt,
+	type FsrsSchedule,
 	type Topic,
 	type TopicDomain,
 	type TopicRelation,
@@ -17,6 +28,22 @@ import {
 test("canonicalizeKey normalizes accents, punctuation, and whitespace", () => {
 	assert.equal(canonicalizeKey("Paginação & Memória Virtual!"), "paginacao-memoria-virtual");
 	assert.equal(canonicalizeKey("  Limited Direct Execution (LDE) "), "limited-direct-execution-lde");
+});
+
+test("normalizeTopicTitle converts snake_case LLM titles to readable Title Case while preserving normal titles", () => {
+	assert.equal(normalizeTopicTitle("abstraction_in_os_design"), "Abstraction in OS Design");
+	assert.equal(normalizeTopicTitle("process_isolation"), "Process Isolation");
+	assert.equal(normalizeTopicTitle("tlb_and_cpu_cache"), "TLB and CPU Cache");
+	assert.equal(normalizeTopicTitle("Limited Direct Execution"), "Limited Direct Execution");
+	assert.equal(normalizeTopicTitle("copy-on-write"), "copy-on-write");
+});
+
+test("isFrontMatterSection identifies Contents, Preface, and Index sections", () => {
+	assert.equal(isFrontMatterSection("Contents"), true);
+	assert.equal(isFrontMatterSection("Book > Table of Contents"), true);
+	assert.equal(isFrontMatterSection("Preface"), true);
+	assert.equal(isFrontMatterSection("Index"), true);
+	assert.equal(isFrontMatterSection("Virtualization > Limited Direct Execution"), false);
 });
 
 test("wouldCreatePrerequisiteCycle prevents cycles and ignores rejected edges", () => {
@@ -257,4 +284,449 @@ test("core edge cases: cyclic fallback in topologicalSortTopics and uncalibrated
 	]);
 	assert.equal(selfOnly.comprehension_score, 1);
 	assert.equal(selfOnly.calibration_gap, null);
+});
+
+test("recommendNextTopics prioritizes FSRS due reviews (even consolidated) and cools down future reviews", () => {
+	const tDue = new Date("2026-11-20T10:00:00Z").getTime();
+	const tFuture = new Date("2026-12-06T10:00:00Z").getTime();
+	const now = new Date("2026-12-06T12:00:00Z");
+
+	const topics: Topic[] = [
+		{
+			id: "t_due_cons",
+			title: "Due Consolidated Topic",
+			canonical_key: "due-consolidated",
+			summary: "",
+			document_id: "d1",
+			section_ref: null,
+			status: "consolidated",
+			created_at: "2026-11-01T00:00:00Z",
+		},
+		{
+			id: "t_cooldown",
+			title: "Cooldown Topic",
+			canonical_key: "cooldown-topic",
+			summary: "",
+			document_id: "d1",
+			section_ref: null,
+			status: "in_progress",
+			created_at: "2026-11-01T00:00:00Z",
+		},
+		{
+			id: "t_untried",
+			title: "Untried Topic",
+			canonical_key: "untried-topic",
+			summary: "",
+			document_id: "d1",
+			section_ref: null,
+			status: "not_started",
+			created_at: "2026-11-01T00:00:00Z",
+		},
+	];
+	const domains: TopicDomain[] = topics.map((t) => ({
+		topic_id: t.id,
+		domain_area: "operating_systems",
+		weight: 1,
+	}));
+
+	const dueSchedule = rate(createSchedule(tDue), 4, tDue); // due in ~few days after Nov 20 -> overdue on Dec 6
+	const futureSchedule = rate(createSchedule(tFuture), 4, tFuture); // due days after Dec 6 -> not due
+
+	const consolidatedMastery = {
+		...computeTopicMastery("t_due_cons", []),
+		overall_score: 0.85,
+		attempt_count: 4,
+		distinct_days: 3,
+		derived_status: "consolidated" as const,
+	};
+	const cooldownMastery = {
+		...computeTopicMastery("t_cooldown", []),
+		overall_score: 0.5,
+		attempt_count: 1,
+		distinct_days: 1,
+		derived_status: "in_progress" as const,
+	};
+
+	const masteryByTopic = new Map([
+		["t_due_cons", consolidatedMastery],
+		["t_cooldown", cooldownMastery],
+		["t_untried", computeTopicMastery("t_untried", [])],
+	]);
+	const scheduleByTopic = new Map<string, FsrsSchedule>([
+		["t_due_cons", dueSchedule],
+		["t_cooldown", futureSchedule],
+	]);
+
+	const radar = computeSkillRadar(DEFAULT_CAREER_GOALS, topics, domains, masteryByTopic);
+	const { recommendations } = recommendNextTopics({
+		topics,
+		topicDomains: domains,
+		relations: [],
+		masteryByTopic,
+		scheduleByTopic,
+		radar,
+		now,
+	});
+
+	assert.equal(recommendations[0]!.topic.id, "t_due_cons");
+	assert.equal(recommendations[0]!.fsrs?.is_due, true);
+	assert.ok(recommendations[0]!.reasons.some((r) => /FSRS review/i.test(r)));
+
+	const cooldownRec = recommendations.find((r) => r.topic.id === "t_cooldown")!;
+	const untriedRec = recommendations.find((r) => r.topic.id === "t_untried")!;
+	assert.equal(cooldownRec.fsrs?.is_due, false);
+	assert.ok(cooldownRec.reasons.some((r) => /Consolidating/i.test(r)));
+	assert.ok(untriedRec.priority_score > cooldownRec.priority_score);
+
+	const dueOnly = recommendNextTopics({
+		topics,
+		topicDomains: domains,
+		relations: [],
+		masteryByTopic,
+		scheduleByTopic,
+		radar,
+		now,
+		onlyDue: true,
+	});
+	assert.equal(dueOnly.recommendations.length, 1);
+	assert.equal(dueOnly.recommendations[0]!.topic.id, "t_due_cons");
+});
+
+test("findCrossBookCandidates ranks exact and partial concept overlaps across two books", () => {
+	const topicsA = [
+		{ id: "a_root", title: "OSTEP", canonical_key: "ostep" },
+		{ id: "a_vm", title: "Virtual Memory", canonical_key: "virtual-memory" },
+		{ id: "a_pt", title: "Page Tables", canonical_key: "page-tables" },
+		{ id: "a_tlb", title: "Paging and TLB", canonical_key: "paging-and-tlb" },
+		{ id: "a_sched", title: "CPU Scheduling", canonical_key: "cpu-scheduling" },
+	];
+	const topicsB = [
+		{ id: "b_root", title: "CSAPP", canonical_key: "csapp" },
+		{ id: "b_vm", title: "Virtual Memory", canonical_key: "virtual-memory" },
+		{ id: "b_mlpt", title: "Multi-Level Page Tables", canonical_key: "multi-level-page-tables" },
+		{ id: "b_tlb", title: "TLB Address Translation", canonical_key: "tlb-address-translation" },
+		{ id: "b_net", title: "Network Sockets", canonical_key: "network-sockets" },
+	];
+
+	const candidates = findCrossBookCandidates(topicsA, topicsB, {
+		excludeTopicIds: new Set(["a_root", "b_root"]),
+	});
+
+	const exactVm = candidates.find(
+		(c) => c.source_topic_id === "a_vm" && c.target_topic_id === "b_vm",
+	);
+	assert.ok(exactVm);
+	assert.ok(exactVm.confidence >= 0.9);
+	assert.equal(exactVm.relation_type, "related_to");
+
+	const ptMatch = candidates.find(
+		(c) => c.source_topic_id === "a_pt" && c.target_topic_id === "b_mlpt",
+	);
+	assert.ok(ptMatch);
+	assert.match(ptMatch.rationale, /page|tables/);
+
+	const tlbMatch = candidates.find(
+		(c) => c.source_topic_id === "a_tlb" && c.target_topic_id === "b_tlb",
+	);
+	assert.ok(tlbMatch);
+	assert.match(tlbMatch.rationale, /tlb/);
+
+	assert.equal(
+		candidates.some((c) => c.source_topic_id === "a_sched" || c.target_topic_id === "b_net"),
+		false,
+	);
+	assert.equal(
+		candidates.some((c) => c.source_topic_id === "a_root" || c.target_topic_id === "b_root"),
+		false,
+	);
+});
+
+test("computeTopicMastery links retention_score to FSRS stability instead of fixed 21-day decay", () => {
+	const now = new Date("2026-12-10T12:00:00Z");
+
+	const fragileAttempts: Attempt[] = [
+		{
+			id: "frag1",
+			topic_id: "t_fragile",
+			mode_id: "active_recall",
+			timestamp: "2026-12-03T12:00:00Z",
+			duration_ms: 15_000,
+			self_rating: 3,
+			ai_outcome: "fail",
+			ai_score: 0.3,
+			ai_feedback: null,
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+	];
+
+	const stableAttempts: Attempt[] = [
+		{
+			id: "stab1",
+			topic_id: "t_stable",
+			mode_id: "active_recall",
+			timestamp: "2026-11-15T12:00:00Z",
+			duration_ms: 15_000,
+			self_rating: 4,
+			ai_outcome: "success",
+			ai_score: 0.9,
+			ai_feedback: null,
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+		{
+			id: "stab2",
+			topic_id: "t_stable",
+			mode_id: "self_explanation",
+			timestamp: "2026-11-24T12:00:00Z",
+			duration_ms: 15_000,
+			self_rating: 4,
+			ai_outcome: "success",
+			ai_score: 0.9,
+			ai_feedback: null,
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+		{
+			id: "stab3",
+			topic_id: "t_stable",
+			mode_id: "practical_transfer",
+			timestamp: "2026-12-03T12:00:00Z",
+			duration_ms: 15_000,
+			self_rating: 4,
+			ai_outcome: "success",
+			ai_score: 0.9,
+			ai_feedback: null,
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+	];
+
+	const mFragile = computeTopicMastery("t_fragile", fragileAttempts, now);
+	const mStable = computeTopicMastery("t_stable", stableAttempts, now);
+	assert.ok(mStable.retention_score > mFragile.retention_score + 0.3);
+
+	const sched = replayScheduleFromAttempts(stableAttempts)!;
+	const summary = summarizeFsrsSchedule(sched, now);
+	assert.ok(typeof summary.retrievability === "number");
+	assert.ok(summary.retrievability >= 0 && summary.retrievability <= 1);
+});
+
+test("recommendStudyMode adapts across untried, overconfident/failed, comprehension-only, transfer-only, and FSRS due states", () => {
+	const mkMastery = (overrides: Partial<ReturnType<typeof computeTopicMastery>> = {}) => ({
+		...computeTopicMastery("t_mode", []),
+		...overrides,
+	});
+	const mkAtt = (
+		id: string,
+		mode_id: Attempt["mode_id"],
+		ai_outcome: Attempt["ai_outcome"],
+		self_rating: Attempt["self_rating"] = 3,
+	): Attempt => ({
+		id,
+		topic_id: "t_mode",
+		mode_id,
+		timestamp: "2026-12-06T12:00:00Z",
+		duration_ms: 10_000,
+		self_rating,
+		ai_outcome,
+		ai_score: ai_outcome === "success" ? 0.9 : ai_outcome === "partial" ? 0.5 : 0.2,
+		ai_feedback: null,
+		prompt_text: null,
+		user_response: null,
+		notes: null,
+	});
+
+	assert.equal(
+		recommendStudyMode({ mastery: mkMastery({ attempt_count: 0 }), attempts: [], neighborCount: 0 }).mode_id,
+		"active_recall",
+	);
+
+	assert.equal(
+		recommendStudyMode({
+			mastery: mkMastery({ attempt_count: 1, calibration_gap: 0.45 }),
+			attempts: [mkAtt("a1", "active_recall", "partial", 4)],
+			neighborCount: 2,
+		}).mode_id,
+		"self_explanation",
+	);
+
+	assert.equal(
+		recommendStudyMode({
+			mastery: mkMastery({ attempt_count: 1, calibration_gap: 0.1 }),
+			attempts: [mkAtt("a1", "self_explanation", "fail", 1)],
+			neighborCount: 2,
+		}).mode_id,
+		"active_recall",
+	);
+
+	assert.equal(
+		recommendStudyMode({
+			mastery: mkMastery({ attempt_count: 1, comprehension_score: 0.85, transfer_score: 0 }),
+			attempts: [mkAtt("a1", "active_recall", "success", 3)],
+			neighborCount: 2,
+		}).mode_id,
+		"interleaving",
+	);
+
+	assert.equal(
+		recommendStudyMode({
+			mastery: mkMastery({ attempt_count: 1, comprehension_score: 0.85, transfer_score: 0 }),
+			attempts: [mkAtt("a1", "active_recall", "success", 3)],
+			neighborCount: 0,
+		}).mode_id,
+		"practical_transfer",
+	);
+
+	assert.equal(
+		recommendStudyMode({
+			mastery: mkMastery({ attempt_count: 1, transfer_score: 0.85, comprehension_score: 0 }),
+			attempts: [mkAtt("a1", "practical_transfer", "success", 3)],
+			neighborCount: 0,
+		}).mode_id,
+		"self_explanation",
+	);
+
+	const dueHigh = recommendStudyMode({
+		mastery: mkMastery({
+			attempt_count: 3,
+			comprehension_score: 0.85,
+			transfer_score: 0.8,
+			overall_score: 0.82,
+		}),
+		attempts: [
+			mkAtt("a1", "active_recall", "success", 4),
+			mkAtt("a2", "practical_transfer", "success", 4),
+			mkAtt("a3", "active_recall", "success", 4),
+		],
+		neighborCount: 2,
+		fsrs: {
+			state: 2,
+			due_at: "2026-12-06T00:00:00Z",
+			is_due: true,
+			overdue_days: 1,
+			scheduled_days: 5,
+			reps: 3,
+			lapses: 0,
+			stability: 5,
+			difficulty: 4,
+			retrievability: 0.85,
+		},
+	});
+	assert.notEqual(dueHigh.mode_id, "active_recall");
+
+	// recommendNextTopics should populate recommended_mode and recommended_mode_reason
+	const radar = computeSkillRadar(
+		DEFAULT_CAREER_GOALS,
+		[{ id: "t_mode", title: "Page Tables", canonical_key: "page-tables", summary: "", document_id: null, section_ref: null, status: "not_started", created_at: "2026-12-06T00:00:00Z" }],
+		[{ topic_id: "t_mode", domain_area: "operating_systems", weight: 1 }],
+		new Map(),
+	);
+	const recRes = recommendNextTopics({
+		topics: [{ id: "t_mode", title: "Page Tables", canonical_key: "page-tables", summary: "", document_id: null, section_ref: null, status: "not_started", created_at: "2026-12-06T00:00:00Z" }],
+		topicDomains: [{ topic_id: "t_mode", domain_area: "operating_systems", weight: 1 }],
+		relations: [],
+		masteryByTopic: new Map(),
+		radar,
+	});
+	assert.equal(recRes.recommendations[0]!.recommended_mode, "active_recall");
+	assert.ok(recRes.recommendations[0]!.recommended_mode_reason.length > 0);
+});
+
+test("computeTopicMastery prefers confidence_pre over post-feedback self_rating for calibration_gap", () => {
+	const now = new Date("2026-12-06T12:00:00Z");
+	const att: Attempt = {
+		id: "conf_1",
+		topic_id: "t_conf",
+		mode_id: "active_recall",
+		timestamp: "2026-12-06T11:00:00Z",
+		duration_ms: 12_000,
+		confidence_pre: 4,
+		self_rating: 1,
+		ai_outcome: "fail",
+		ai_score: 0.2,
+		ai_feedback: "Overconfident before feedback, honest FSRS rating after.",
+		prompt_text: null,
+		user_response: null,
+		notes: null,
+	};
+	const mPre = computeTopicMastery("t_conf", [att], now);
+	assert.equal(mPre.calibration_gap, 0.8);
+
+	const mFallback = computeTopicMastery(
+		"t_conf",
+		[{ ...att, id: "conf_2", confidence_pre: null }],
+		now,
+	);
+	assert.equal(mFallback.calibration_gap, -0.2);
+});
+
+test("collectPrerequisiteAncestors returns strict ancestors in foundational-first topological order", () => {
+	const edges = [
+		{ source_topic_id: "A", target_topic_id: "B", relation_type: "prerequisite_of" as const, status: "approved" as const },
+		{ source_topic_id: "B", target_topic_id: "C", relation_type: "prerequisite_of" as const, status: "approved" as const },
+		{ source_topic_id: "C", target_topic_id: "Target", relation_type: "prerequisite_of" as const, status: "approved" as const },
+		{ source_topic_id: "X", target_topic_id: "Y", relation_type: "prerequisite_of" as const, status: "approved" as const },
+		{ source_topic_id: "Z", target_topic_id: "Target", relation_type: "prerequisite_of" as const, status: "rejected" as const },
+	];
+	assert.deepEqual(collectPrerequisiteAncestors("Target", edges), ["A", "B", "C"]);
+	assert.deepEqual(collectPrerequisiteAncestors("A", edges), []);
+});
+
+test("wouldCreateRelationCycle guards part_of cycles and findCrossBookCandidates prevents Hit/Miss false positives", () => {
+	const partOfEdges = [
+		{ source_topic_id: "A", target_topic_id: "B", relation_type: "part_of" as const, status: "approved" as const },
+	];
+	assert.equal(wouldCreateRelationCycle(partOfEdges, "B", "A", "part_of"), true);
+	assert.equal(wouldCreateRelationCycle(partOfEdges, "C", "A", "part_of"), false);
+
+	const ostep = [
+		{ id: "o_miss", title: "Handling TLB Misses", canonical_key: "handling-tlb-misses" },
+	];
+	const csapp = [
+		{ id: "c_hit", title: "TLB Hit Handling", canonical_key: "tlb-hit-handling" },
+		{ id: "c_miss", title: "TLB Miss Handling", canonical_key: "tlb-miss-handling" },
+	];
+	const cands = findCrossBookCandidates(ostep, csapp);
+	assert.equal(
+		cands.some((c) => c.source_topic_id === "o_miss" && c.target_topic_id === "c_miss"),
+		true,
+	);
+	assert.equal(
+		cands.some((c) => c.source_topic_id === "o_miss" && c.target_topic_id === "c_hit"),
+		false,
+	);
+});
+
+test("recommendNextTopics deprioritizes structural part_of container nodes below atomic child topics", () => {
+	const topics: Topic[] = [
+		{ id: "sec_root", title: "Ch 19 - TLBs", canonical_key: "ch-19-tlbs", summary: "Chapter container", document_id: "d1", section_ref: "Ch 19", status: "not_started", created_at: "2026-12-06T00:00:00Z" },
+		{ id: "child_hit", title: "TLB Hit", canonical_key: "tlb-hit", summary: "Fast hit path", document_id: "d1", section_ref: "Ch 19", status: "not_started", created_at: "2026-12-06T00:00:01Z" },
+	];
+	const topicDomains: TopicDomain[] = [
+		{ topic_id: "sec_root", domain_area: "operating_systems", weight: 1 },
+		{ topic_id: "child_hit", domain_area: "operating_systems", weight: 1 },
+	];
+	const relations: TopicRelation[] = [
+		{
+			id: "r_part",
+			source_topic_id: "child_hit",
+			target_topic_id: "sec_root",
+			relation_type: "part_of",
+			status: "approved",
+			confidence: 1,
+			evidence_chunk_id: null,
+			rationale: null,
+			created_at: "2026-12-06T00:00:00Z",
+		},
+	];
+	const radar = computeSkillRadar(DEFAULT_CAREER_GOALS, topics, topicDomains, new Map());
+	const res = recommendNextTopics({ topics, topicDomains, relations, masteryByTopic: new Map(), radar });
+	assert.equal(res.recommendations[0]!.topic.id, "child_hit");
+	assert.equal(res.recommendations[1]!.topic.id, "sec_root");
+	assert.ok(res.recommendations[1]!.reasons.some((r) => /container/i.test(r)));
 });

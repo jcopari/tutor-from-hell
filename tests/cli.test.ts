@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -52,6 +54,14 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		const helpRes = await runCli(["--help"], dbPath);
 		assert.equal(helpRes.code, 0);
 		assert.match(helpRes.stdout, /Usage:/);
+		assert.match(helpRes.stdout, /tfh serve/);
+		assert.match(helpRes.stdout, /--no-think/);
+		assert.match(helpRes.stdout, /--editor/);
+		assert.match(helpRes.stdout, /--delimiter/);
+		assert.match(helpRes.stdout, /--blind/);
+		assert.match(helpRes.stdout, /--mode auto\|/);
+		assert.match(helpRes.stdout, /tfh probe/);
+		assert.match(helpRes.stdout, /tfh goals plan/);
 
 		const initRes = await runCli(["init"], dbPath);
 		assert.equal(initRes.code, 0);
@@ -74,9 +84,9 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		}>;
 		assert.ok(updatedGoals.some((g) => g.domain_area === "distributed_systems" && g.target_level === 0.9));
 
-		// ingest --no-llm --json
+		// ingest --no-llm --skip-front-matter --json
 		const ingestRes = await runCli(
-			["ingest", mdPath, "--domain", "operating_systems", "--no-llm", "--json"],
+			["ingest", mdPath, "--domain", "operating_systems", "--no-llm", "--skip-front-matter", "--json"],
 			dbPath,
 		);
 		assert.equal(ingestRes.code, 0, ingestRes.stderr);
@@ -84,10 +94,12 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 			document_id: string;
 			chunks_count: number;
 			skeleton_topics: number;
+			chunks_skipped_front_matter: number;
 		};
 		assert.ok(ingestJson.document_id.startsWith("doc_"));
 		assert.equal(ingestJson.chunks_count, 2);
 		assert.equal(ingestJson.skeleton_topics, 3);
+		assert.equal(ingestJson.chunks_skipped_front_matter, 0);
 
 		// graph show (--json and text)
 		const graphJsonRes = await runCli(["graph", "show", "--doc", ingestJson.document_id, "--json"], dbPath);
@@ -128,6 +140,7 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 			store.recordAttempt({
 				topic_id: ldeTopic.id,
 				mode_id: "active_recall",
+				timestamp: new Date(Date.now() - 10 * 86_400_000).toISOString(),
 				duration_ms: 14_000,
 				self_rating: 3,
 				ai_outcome: "success",
@@ -153,12 +166,31 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		// roadmap (--json and text)
 		const roadmapJsonRes = await runCli(["roadmap", "--domain", "operating_systems", "--limit", "3", "--json"], dbPath);
 		assert.equal(roadmapJsonRes.code, 0);
-		const roadmapData = JSON.parse(roadmapJsonRes.stdout) as { recommendations: Array<{ topic: { id: string } }> };
+		const roadmapData = JSON.parse(roadmapJsonRes.stdout) as {
+			recommendations: Array<{ topic: { id: string }; recommended_mode: string; recommended_mode_reason: string }>;
+		};
 		assert.ok(roadmapData.recommendations.length >= 1);
+		assert.ok(
+			["active_recall", "self_explanation", "interleaving", "practical_transfer"].includes(
+				roadmapData.recommendations[0]!.recommended_mode,
+			),
+		);
+		assert.ok(roadmapData.recommendations[0]!.recommended_mode_reason.length > 0);
 
 		const roadmapTextRes = await runCli(["roadmap"], dbPath);
 		assert.equal(roadmapTextRes.code, 0);
 		assert.match(roadmapTextRes.stdout, /Recommended study path/);
+		assert.match(roadmapTextRes.stdout, /mode=/);
+
+		// roadmap --due --json
+		const dueRoadmapRes = await runCli(["roadmap", "--due", "--json"], dbPath);
+		assert.equal(dueRoadmapRes.code, 0, dueRoadmapRes.stderr);
+		const dueRoadmapData = JSON.parse(dueRoadmapRes.stdout) as {
+			recommendations: Array<{ topic: { id: string }; fsrs: { is_due: boolean } | null }>;
+		};
+		assert.equal(dueRoadmapData.recommendations.length, 1);
+		assert.equal(dueRoadmapData.recommendations[0]!.topic.id, ldeTopic.id);
+		assert.equal(dueRoadmapData.recommendations[0]!.fsrs?.is_due, true);
 
 		// stats (global + --topic, json + text)
 		const statsJsonRes = await runCli(["stats", "--json"], dbPath);
@@ -169,6 +201,7 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		const statsTextRes = await runCli(["stats"], dbPath);
 		assert.equal(statsTextRes.code, 0);
 		assert.match(statsTextRes.stdout, /Career Skill Radar/);
+		assert.match(statsTextRes.stdout, /Due reviews:/);
 
 		const topicStatsJson = await runCli(["stats", "--topic", ldeTopic.id, "--json"], dbPath);
 		assert.equal(topicStatsJson.code, 0);
@@ -207,6 +240,476 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 			assert.match(badRes.stderr, /Error:/);
 		}
 	} finally {
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("CLI serve: starts local HTTP visualizer on port 0, serves UI + API, and shuts down cleanly on SIGTERM", async () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-serve-"));
+	const dbPath = path.join(tmpDir, "serve-test.db");
+
+	const store = new TutorStore(dbPath);
+	const topic = store.upsertTopic({ id: "top_srv", title: "Page Faults", summary: "OS page fault trap" });
+	store.addTopicDomain(topic.id, "operating_systems", 1.0);
+	store.close();
+
+	const child = spawn(process.execPath, [CLI_PATH, "serve", "--port", "0"], {
+		env: { ...process.env, TFH_DB_PATH: dbPath },
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+
+	const rl = createInterface({ input: child.stdout });
+	try {
+		const url = await new Promise<string>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error("Timed out waiting for tfh serve URL")), 5000);
+			rl.on("line", (line) => {
+				const match = line.match(/https?:\/\/127\.0\.0\.1:\d+/);
+				if (match) {
+					clearTimeout(timer);
+					resolve(match[0]);
+				}
+			});
+			child.once("exit", (code) => {
+				clearTimeout(timer);
+				reject(new Error(`tfh serve exited prematurely with code ${code}`));
+			});
+		});
+
+		const htmlResp = await fetch(`${url}/`);
+		assert.equal(htmlResp.status, 200);
+		const html = await htmlResp.text();
+		assert.ok(html.includes('id="radar-svg"'));
+		assert.ok(html.includes('id="graph-svg"'));
+
+		const apiResp = await fetch(`${url}/api/overview`);
+		assert.equal(apiResp.status, 200);
+		const overview = (await apiResp.json()) as { total_topics: number };
+		assert.equal(overview.total_topics, 1);
+
+		const exitCode = await new Promise<number | null>((resolve) => {
+			child.once("exit", (code) => resolve(code));
+			child.kill("SIGTERM");
+		});
+		assert.equal(exitCode, 0);
+	} finally {
+		rl.close();
+		if (!child.killed) child.kill("SIGKILL");
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("CLI multi-book curation: OSTEP <-> CSAPP ingest, graph link --no-llm, add-link, review-links --cross-book, approve-link --all, and graph show --cross-book", async () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-multibook-cli-"));
+	const dbPath = path.join(tmpDir, "multibook.db");
+	const ostepPath = path.join(tmpDir, "ostep.md");
+	const csappPath = path.join(tmpDir, "csapp.md");
+
+	writeFileSync(
+		ostepPath,
+		"# OSTEP Book\n\n## Virtual Memory\n\nAddress spaces in OS.\n\n## Page Tables\n\nMapping virtual pages.\n",
+		"utf-8",
+	);
+	writeFileSync(
+		csappPath,
+		"# CSAPP Book\n\n## Virtual Memory\n\nHardware MMU address translation.\n\n## Multi-Level Page Tables\n\nFour-level page table walk on x86-64.\n",
+		"utf-8",
+	);
+
+	try {
+		const ostepIngest = JSON.parse(
+			(
+				await runCli(
+					["ingest", ostepPath, "--domain", "operating_systems", "--title", "OSTEP Book", "--no-llm", "--json"],
+					dbPath,
+				)
+			).stdout,
+		) as { document_id: string };
+		const csappIngest = JSON.parse(
+			(
+				await runCli(
+					["ingest", csappPath, "--domain", "computer_architecture", "--title", "CSAPP Book", "--no-llm", "--json"],
+					dbPath,
+				)
+			).stdout,
+		) as { document_id: string };
+
+		const linkRes = await runCli(
+			["graph", "link", ostepIngest.document_id, csappIngest.document_id, "--no-llm", "--json"],
+			dbPath,
+		);
+		assert.equal(linkRes.code, 0, linkRes.stderr);
+		const linkJson = JSON.parse(linkRes.stdout) as { suggested_count: number };
+		assert.ok(linkJson.suggested_count >= 1);
+
+		const reviewJsonRes = await runCli(["graph", "review-links", "--cross-book", "--json"], dbPath);
+		assert.equal(reviewJsonRes.code, 0, reviewJsonRes.stderr);
+		const reviewList = JSON.parse(reviewJsonRes.stdout) as Array<{
+			id: string;
+			is_cross_book: boolean;
+			source_document_title: string | null;
+			target_document_title: string | null;
+		}>;
+		assert.ok(reviewList.length >= 1);
+		assert.equal(reviewList[0]!.is_cross_book, true);
+		assert.ok(reviewList[0]!.source_document_title);
+		assert.ok(reviewList[0]!.target_document_title);
+
+		const reviewTextRes = await runCli(["graph", "review-links", "--cross-book"], dbPath);
+		assert.equal(reviewTextRes.code, 0);
+		assert.match(reviewTextRes.stdout, /\[OSTEP Book\]/);
+		assert.match(reviewTextRes.stdout, /\[CSAPP Book\]/);
+
+		const approveAllRes = await runCli(["graph", "approve-link", "--all"], dbPath);
+		assert.equal(approveAllRes.code, 0, approveAllRes.stderr);
+		assert.match(approveAllRes.stdout, /Approved \d+ link/);
+
+		const pendingAfterRes = await runCli(["graph", "review-links", "--json"], dbPath);
+		const pendingAfter = JSON.parse(pendingAfterRes.stdout) as unknown[];
+		assert.equal(pendingAfter.length, 0);
+
+		const ostepGraph = JSON.parse(
+			(await runCli(["graph", "show", "--doc", ostepIngest.document_id, "--json"], dbPath)).stdout,
+		) as { topics: Array<{ id: string; canonical_key: string }> };
+		const csappGraph = JSON.parse(
+			(await runCli(["graph", "show", "--doc", csappIngest.document_id, "--json"], dbPath)).stdout,
+		) as { topics: Array<{ id: string; canonical_key: string }> };
+
+		const ostepPt = ostepGraph.topics.find((t) => t.canonical_key === "page-tables")!;
+		const csappMlpt = csappGraph.topics.find((t) => t.canonical_key === "multi-level-page-tables")!;
+
+		const addLinkRes = await runCli(
+			[
+				"graph",
+				"add-link",
+				ostepPt.id,
+				csappMlpt.id,
+				"--type",
+				"deepens",
+				"--rationale",
+				"CSAPP shows hardware PTE bits",
+				"--json",
+			],
+			dbPath,
+		);
+		assert.equal(addLinkRes.code, 0, addLinkRes.stderr);
+		const addedLink = JSON.parse(addLinkRes.stdout) as { status: string; relation_type: string };
+		assert.equal(addedLink.status, "approved");
+		assert.equal(addedLink.relation_type, "deepens");
+
+		const crossShowRes = await runCli(["graph", "show", "--cross-book", "--json"], dbPath);
+		assert.equal(crossShowRes.code, 0, crossShowRes.stderr);
+		const crossShow = JSON.parse(crossShowRes.stdout) as {
+			topics: Array<{ id: string; document_id: string | null }>;
+			relations: Array<{ id: string; source_topic_id: string; target_topic_id: string }>;
+		};
+		assert.ok(crossShow.relations.length >= 2);
+		const docByTopic = new Map(crossShow.topics.map((t) => [t.id, t.document_id]));
+		for (const r of crossShow.relations) {
+			assert.notEqual(docByTopic.get(r.source_topic_id), docByTopic.get(r.target_topic_id));
+		}
+	} finally {
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("CLI study: supports multi-line delimiter answers and --editor mode against mock LLM", async () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-study-cli-"));
+	const dbPath = path.join(tmpDir, "study.db");
+	const editorScript = path.join(tmpDir, "mock-editor.mjs");
+
+	writeFileSync(
+		editorScript,
+		`import { readFileSync, writeFileSync } from "node:fs";
+const p = process.argv[2];
+const head = readFileSync(p, "utf-8");
+writeFileSync(p, head + "\\nEditor line 1\\n\\nEditor line 2\\n", "utf-8");
+`,
+		"utf-8",
+	);
+
+	const store = new TutorStore(dbPath);
+	const topic = store.upsertTopic({
+		id: "top_study_lde",
+		title: "Limited Direct Execution",
+		summary: "User/kernel mode transitions via trap table.",
+	});
+	store.addTopicDomain(topic.id, "operating_systems", 1.0);
+	store.close();
+
+	const server = http.createServer(async (req, res) => {
+		const chunks: Buffer[] = [];
+		for await (const c of req) {
+			chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+		}
+		const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as {
+			messages?: Array<{ role: string; content: string }>;
+		};
+		const joined = (body.messages ?? []).map((m) => m.content).join("\n");
+		const content = joined.includes("Learner's Answer:")
+			? JSON.stringify({
+					ai_outcome: "success",
+					ai_score: 0.9,
+					missing_concepts: [],
+					feedback: "Clear explanation.",
+					reference_answer: "Boot-time kernel initialization.",
+				})
+			: JSON.stringify({
+					prompt: "Explain LDE trap table.",
+					expected_points: ["kernel boot init"],
+				});
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+	});
+
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+	const addr = server.address() as { port: number };
+	const apiBase = `http://127.0.0.1:${addr.port}/v1`;
+
+	const runStudyWithInput = (args: string[], stdinText: string, extraEnv: Record<string, string> = {}) =>
+		new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+			const child = spawn(process.execPath, [CLI_PATH, ...args], {
+				env: {
+					...process.env,
+					TFH_DB_PATH: dbPath,
+					TFH_API_BASE: apiBase,
+					...extraEnv,
+				},
+				stdio: ["pipe", "pipe", "pipe"],
+			});
+			let out = "";
+			let err = "";
+			child.stdout.on("data", (d) => {
+				out += String(d);
+			});
+			child.stderr.on("data", (d) => {
+				err += String(d);
+			});
+			child.once("exit", (code) => resolve({ code, stdout: out, stderr: err }));
+			child.stdin.write(stdinText);
+			child.stdin.end();
+		});
+
+	try {
+		const res1 = await runStudyWithInput(
+			["study", topic.id, "--provider", "openai-compat", "--model", "mock-m"],
+			"Paragraph one explaining LDE.\n\nParagraph two about trap table.\n.\n4\n3\nGreat session\n",
+		);
+		assert.equal(res1.code, 0, res1.stderr);
+		assert.match(res1.stdout, /Auto-selected mode: active_recall/);
+		assert.match(res1.stdout, /AI Outcome: SUCCESS/);
+		assert.match(res1.stdout, /Next FSRS review:/);
+
+		const res2 = await runStudyWithInput(
+			["study", topic.id, "--editor", "--provider", "openai-compat", "--model", "mock-m"],
+			"3\n4\nEditor note\n",
+			{ EDITOR: `"${process.execPath}" "${editorScript}"` },
+		);
+		assert.equal(res2.code, 0, res2.stderr);
+		assert.match(res2.stdout, /Auto-selected mode: practical_transfer/);
+		assert.match(res2.stdout, /AI Outcome: SUCCESS/);
+
+		const res3 = await runStudyWithInput(
+			["study", topic.id, "--blind", "--provider", "openai-compat", "--model", "mock-m"],
+			"Trap table answer.\n.\n2\n3\nBlind note\n",
+		);
+		assert.equal(res3.code, 0, res3.stderr);
+		assert.match(res3.stdout, /=== Blind Study Session/);
+		const [beforeEval, afterEval] = res3.stdout.split("Evaluating with AI rubric...");
+		assert.ok(beforeEval && afterEval);
+		assert.equal(beforeEval.includes("Limited Direct Execution"), false);
+		assert.match(afterEval, /Revealed topic: Limited Direct Execution/);
+
+		const checkStore = new TutorStore(dbPath);
+		try {
+			const attempts = checkStore.listAttempts({ topicId: topic.id });
+			assert.equal(attempts.length, 3);
+			assert.equal(
+				attempts[0]!.user_response,
+				"Paragraph one explaining LDE.\n\nParagraph two about trap table.",
+			);
+			assert.equal(attempts[0]!.confidence_pre, 4);
+			assert.equal(attempts[1]!.user_response, "Editor line 1\n\nEditor line 2");
+			assert.equal(attempts[1]!.confidence_pre, 3);
+			assert.equal(attempts[2]!.confidence_pre, 2);
+		} finally {
+			checkStore.close();
+		}
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("CLI probe: inspects prerequisite plan (--plan) and runs interactive diagnostic probe stopping at first gap", async () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-probe-cli-"));
+	const dbPath = path.join(tmpDir, "probe.db");
+
+	const store = new TutorStore(dbPath);
+	const a = store.upsertTopic({ id: "top_probe_a", title: "CPU Modes", summary: "User vs kernel privilege rings" });
+	const b = store.upsertTopic({ id: "top_probe_b", title: "System Calls", summary: "Trap instruction invocation" });
+	const target = store.upsertTopic({ id: "top_probe_t", title: "Process Scheduling", summary: "Preemptive scheduling" });
+	for (const t of [a, b, target]) store.addTopicDomain(t.id, "operating_systems", 1.0);
+	store.addRelation({ source_topic_id: a.id, target_topic_id: b.id, relation_type: "prerequisite_of", status: "approved" });
+	store.addRelation({ source_topic_id: b.id, target_topic_id: target.id, relation_type: "prerequisite_of", status: "approved" });
+	store.close();
+
+	const planRes = await runCli(["probe", target.id, "--plan", "--json"], dbPath);
+	assert.equal(planRes.code, 0, planRes.stderr);
+	const planJson = JSON.parse(planRes.stdout) as { steps: Array<{ topic: { id: string } }> };
+	assert.deepEqual(
+		planJson.steps.map((s) => s.topic.id),
+		[a.id, b.id],
+	);
+
+	const server = http.createServer(async (req, res) => {
+		const chunks: Buffer[] = [];
+		for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+		const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as {
+			messages?: Array<{ content: string }>;
+		};
+		const joined = (body.messages ?? []).map((m) => m.content).join("\n");
+		const content = joined.includes("Learner's Answer:")
+			? JSON.stringify({
+					ai_outcome: "fail",
+					ai_score: 0.25,
+					missing_concepts: ["Privilege level bit in CPU"],
+					feedback: "Missed hardware privilege ring distinction.",
+					reference_answer: "CPU tracks current privilege level in hardware.",
+				})
+			: JSON.stringify({
+					prompt: "What prevents user programs from running privileged hardware instructions?",
+					expected_points: ["Privilege ring bit"],
+				});
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+	const addr = server.address() as { port: number };
+
+	try {
+		const probeOut = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+			const child = spawn(
+				process.execPath,
+				[CLI_PATH, "probe", target.id, "--provider", "openai-compat", "--model", "mock-m"],
+				{
+					env: {
+						...process.env,
+						TFH_DB_PATH: dbPath,
+						TFH_API_BASE: `http://127.0.0.1:${addr.port}/v1`,
+					},
+					stdio: ["pipe", "pipe", "pipe"],
+				},
+			);
+			let stdout = "";
+			let stderr = "";
+			child.stdout.on("data", (d) => {
+				stdout += String(d);
+			});
+			child.stderr.on("data", (d) => {
+				stderr += String(d);
+			});
+			child.once("exit", (code) => resolve({ code, stdout, stderr }));
+			child.stdin.write("Weak guess.\n.\n3\n");
+			child.stdin.end();
+		});
+
+		assert.equal(probeOut.code, 0, probeOut.stderr);
+		assert.match(probeOut.stdout, /GAP FOUND/);
+		assert.match(probeOut.stdout, new RegExp(a.id));
+
+		const checkStore = new TutorStore(dbPath);
+		try {
+			const attemptsA = checkStore.listAttempts({ topicId: a.id });
+			assert.equal(attemptsA.length, 1);
+			assert.equal(attemptsA[0]!.confidence_pre, 3);
+		} finally {
+			checkStore.close();
+		}
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("CLI goals plan: generates a domain curriculum DAG from an objective against mock LLM", async () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-goals-plan-cli-"));
+	const dbPath = path.join(tmpDir, "goals-plan.db");
+
+	const server = http.createServer(async (_req, res) => {
+		const content = JSON.stringify({
+			domain_area: "quant_finance",
+			domain_label: "Quantitative Finance",
+			summary: "From linear algebra & stochastic calculus to option pricing.",
+			topics: [
+				{
+					title: "Linear Algebra Foundations",
+					canonical_key: "linear-algebra-foundations",
+					summary: "Eigenvalues, covariance matrices, and Cholesky decomposition.",
+					recommended_resources: ["Strang - Introduction to Linear Algebra"],
+				},
+				{
+					title: "Options Pricing Models",
+					canonical_key: "options-pricing-models",
+					summary: "Black-Scholes PDE and risk-neutral valuation.",
+					recommended_resources: ["Shreve - Stochastic Calculus for Finance II"],
+				},
+			],
+			prerequisites: [
+				{
+					source_key: "linear-algebra-foundations",
+					target_key: "options-pricing-models",
+					rationale: "Portfolio variance & correlated Brownian motions depend on linear algebra.",
+				},
+			],
+		});
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+	const addr = server.address() as { port: number };
+
+	try {
+		const origBase = process.env.TFH_API_BASE;
+		process.env.TFH_API_BASE = `http://127.0.0.1:${addr.port}/v1`;
+		try {
+			const planRes = await runCli(
+				[
+					"goals",
+					"plan",
+					"Understand Quantitative Finance",
+					"--domain",
+					"quant_finance",
+					"--provider",
+					"openai-compat",
+					"--model",
+					"mock-m",
+					"--json",
+				],
+				dbPath,
+			);
+			assert.equal(planRes.code, 0, planRes.stderr);
+			const planJson = JSON.parse(planRes.stdout) as {
+				domain_area: string;
+				topics_created: number;
+				relations_created: number;
+			};
+			assert.equal(planJson.domain_area, "quant_finance");
+			assert.equal(planJson.topics_created, 2);
+			assert.equal(planJson.relations_created, 1);
+
+			const roadmapRes = await runCli(["roadmap", "--domain", "quant_finance", "--json"], dbPath);
+			assert.equal(roadmapRes.code, 0, roadmapRes.stderr);
+			const roadmapJson = JSON.parse(roadmapRes.stdout) as {
+				recommendations: Array<{ topic: { title: string }; unlocked: boolean }>;
+			};
+			assert.equal(roadmapJson.recommendations[0]!.topic.title, "Linear Algebra Foundations");
+			assert.equal(roadmapJson.recommendations[0]!.unlocked, true);
+		} finally {
+			if (origBase === undefined) delete process.env.TFH_API_BASE;
+			else process.env.TFH_API_BASE = origBase;
+		}
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
 		rmSync(tmpDir, { recursive: true, force: true });
 	}
 });

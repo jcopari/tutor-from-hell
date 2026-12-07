@@ -7,13 +7,15 @@ import {
 	computeTopicMastery,
 	DEFAULT_CAREER_GOALS,
 	DEFAULT_STUDY_MODES,
-	wouldCreatePrerequisiteCycle,
+	replayScheduleFromAttempts,
+	wouldCreateRelationCycle,
 	type AiOutcome,
 	type Attempt,
 	type CareerGoal,
 	type Chunk,
 	type DocumentSource,
 	type ExtractedDocumentBundle,
+	type FsrsSchedule,
 	type ModeStatsEntry,
 	type RelationStatus,
 	type RelationType,
@@ -169,16 +171,26 @@ export class TutorStore {
 				mode_id TEXT NOT NULL REFERENCES study_modes(id),
 				timestamp TEXT NOT NULL,
 				duration_ms INTEGER NOT NULL,
+				confidence_pre INTEGER,
 				self_rating INTEGER NOT NULL,
 				ai_outcome TEXT,
 				ai_score REAL,
 				ai_feedback TEXT,
+				missing_concepts_json TEXT NOT NULL DEFAULT '[]',
 				prompt_text TEXT,
 				user_response TEXT,
 				notes TEXT
 			);
 			CREATE INDEX IF NOT EXISTS idx_attempts_topic_time ON attempts(topic_id, timestamp);
 		`);
+
+		const attemptCols = this.db.prepare("PRAGMA table_info(attempts)").all() as SqlRow[];
+		if (!attemptCols.some((c) => asString(c.name) === "missing_concepts_json")) {
+			this.db.exec("ALTER TABLE attempts ADD COLUMN missing_concepts_json TEXT NOT NULL DEFAULT '[]';");
+		}
+		if (!attemptCols.some((c) => asString(c.name) === "confidence_pre")) {
+			this.db.exec("ALTER TABLE attempts ADD COLUMN confidence_pre INTEGER;");
+		}
 
 		const insertMode = this.db.prepare(
 			"INSERT OR IGNORE INTO study_modes (id, name, prompt_goal) VALUES (?, ?, ?)",
@@ -510,11 +522,21 @@ export class TutorStore {
 		created_at?: string;
 	}): TopicRelation {
 		const status: RelationStatus = input.status ?? "approved";
-		if (input.relation_type === "prerequisite_of" && status !== "rejected") {
-			const existing = this.listRelations({ relationType: "prerequisite_of" });
-			if (wouldCreatePrerequisiteCycle(existing, input.source_topic_id, input.target_topic_id)) {
+		if (
+			(input.relation_type === "prerequisite_of" || input.relation_type === "part_of") &&
+			status !== "rejected"
+		) {
+			const existing = this.listRelations({ relationType: input.relation_type });
+			if (
+				wouldCreateRelationCycle(
+					existing,
+					input.source_topic_id,
+					input.target_topic_id,
+					input.relation_type,
+				)
+			) {
 				throw new Error(
-					`Cycle rejected: adding prerequisite_of (${input.source_topic_id} -> ${input.target_topic_id}) would create a cycle.`,
+					`Cycle rejected: adding ${input.relation_type} (${input.source_topic_id} -> ${input.target_topic_id}) would create a cycle.`,
 				);
 			}
 		}
@@ -596,13 +618,23 @@ export class TutorStore {
 		}
 		const rel = this.mapRelation(existingRow);
 
-		if (rel.relation_type === "prerequisite_of" && status === "approved") {
-			const others = this.listRelations({ relationType: "prerequisite_of" }).filter(
+		if (
+			(rel.relation_type === "prerequisite_of" || rel.relation_type === "part_of") &&
+			status === "approved"
+		) {
+			const others = this.listRelations({ relationType: rel.relation_type }).filter(
 				(r) => r.id !== relationId,
 			);
-			if (wouldCreatePrerequisiteCycle(others, rel.source_topic_id, rel.target_topic_id)) {
+			if (
+				wouldCreateRelationCycle(
+					others,
+					rel.source_topic_id,
+					rel.target_topic_id,
+					rel.relation_type,
+				)
+			) {
 				throw new Error(
-					`Cannot approve relation ${relationId}: prerequisite_of (${rel.source_topic_id} -> ${rel.target_topic_id}) creates a cycle.`,
+					`Cannot approve relation ${relationId}: ${rel.relation_type} (${rel.source_topic_id} -> ${rel.target_topic_id}) creates a cycle.`,
 				);
 			}
 		}
@@ -669,24 +701,27 @@ export class TutorStore {
 		mode_id: StudyModeId;
 		timestamp?: string;
 		duration_ms: number;
+		confidence_pre?: SelfRating | null;
 		self_rating: SelfRating;
 		ai_outcome?: AiOutcome | null;
 		ai_score?: number | null;
 		ai_feedback?: string | null;
+		missing_concepts?: ReadonlyArray<string>;
 		prompt_text?: string | null;
 		user_response?: string | null;
 		notes?: string | null;
 	}): { attempt: Attempt; mastery: TopicMastery } {
 		const id = input.id || `att_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
 		const timestamp = input.timestamp || new Date().toISOString();
+		const missingConcepts = (input.missing_concepts ?? []).map((s) => s.trim()).filter(Boolean);
 
 		return this.runInTransaction(() => {
 			this.db
 				.prepare(
 					`INSERT INTO attempts (
-						id, topic_id, mode_id, timestamp, duration_ms, self_rating,
-						ai_outcome, ai_score, ai_feedback, prompt_text, user_response, notes
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+						id, topic_id, mode_id, timestamp, duration_ms, confidence_pre, self_rating,
+						ai_outcome, ai_score, ai_feedback, missing_concepts_json, prompt_text, user_response, notes
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				)
 				.run(
 					id,
@@ -694,10 +729,12 @@ export class TutorStore {
 					input.mode_id,
 					timestamp,
 					Math.max(0, Math.round(input.duration_ms)),
+					input.confidence_pre ?? null,
 					input.self_rating,
 					input.ai_outcome ?? null,
 					input.ai_score ?? null,
 					input.ai_feedback ?? null,
+					JSON.stringify(missingConcepts),
 					input.prompt_text ?? null,
 					input.user_response ?? null,
 					input.notes ?? null,
@@ -744,10 +781,12 @@ export class TutorStore {
 			mode_id: asString(row.mode_id) as StudyModeId,
 			timestamp: asString(row.timestamp),
 			duration_ms: asNumber(row.duration_ms),
+			confidence_pre: asNullableNumber(row.confidence_pre) as SelfRating | null,
 			self_rating: asNumber(row.self_rating) as SelfRating,
 			ai_outcome: asNullableString(row.ai_outcome) as AiOutcome | null,
 			ai_score: asNullableNumber(row.ai_score),
 			ai_feedback: asNullableString(row.ai_feedback),
+			missing_concepts: parseJsonArray<string>(row.missing_concepts_json, []),
 			prompt_text: asNullableString(row.prompt_text),
 			user_response: asNullableString(row.user_response),
 			notes: asNullableString(row.notes),
@@ -799,6 +838,24 @@ export class TutorStore {
 		const result = new Map<string, TopicMastery>();
 		for (const topic of topics) {
 			result.set(topic.id, computeTopicMastery(topic.id, grouped.get(topic.id) ?? [], now));
+		}
+		return result;
+	}
+
+	getAllSchedules(): Map<string, FsrsSchedule> {
+		const allAttempts = this.listAttempts();
+		const grouped = new Map<string, Attempt[]>();
+		for (const att of allAttempts) {
+			const list = grouped.get(att.topic_id);
+			if (list) list.push(att);
+			else grouped.set(att.topic_id, [att]);
+		}
+		const result = new Map<string, FsrsSchedule>();
+		for (const [topicId, topicAttempts] of grouped) {
+			const sched = replayScheduleFromAttempts(topicAttempts);
+			if (sched) {
+				result.set(topicId, sched);
+			}
 		}
 		return result;
 	}

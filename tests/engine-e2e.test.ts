@@ -8,12 +8,15 @@ import { promisify } from "node:util";
 import {
 	commitStudyAttempt,
 	evaluateStudyAnswer,
+	extractUnresolvedGaps,
 	generateStudyChallenge,
 	getDiagnosticsReport,
 	ingestBundleIntoStore,
 	resolveExtractorDir,
 	runPythonExtractor,
+	selectRelevantChunks,
 	suggestCrossBookLinks,
+	suggestCrossBookLinksDeterministic,
 } from "../src/engine/index.ts";
 import { FakeLlmProvider } from "../src/llm/index.ts";
 import { TutorStore } from "../src/store/sqlite.ts";
@@ -290,12 +293,19 @@ test("Engine edge cases: cycle rejection, canonical merge, cross-book suggestion
 								confidence: 0.9,
 								rationale: "TLB accelerates virtual memory translation",
 							},
-							// Cyclic prerequisite link: tlb -> vm when vm -> pt; first test valid cross-book prereq then cycle
+							// Cross-book cycle (tlb -> vm when vm -> pt -> tlb exists) must be rejected
 							{
-								source_topic_id: pt.id,
+								source_topic_id: tlb.id,
 								target_topic_id: vm.id,
 								relation_type: "prerequisite_of",
 								confidence: 0.8,
+							},
+							// Intra-book pair (pt -> vm within doc_a) must be skipped
+							{
+								source_topic_id: pt.id,
+								target_topic_id: vm.id,
+								relation_type: "related_to",
+								confidence: 0.7,
 							},
 						],
 					});
@@ -342,9 +352,19 @@ test("Engine edge cases: cycle rejection, canonical merge, cross-book suggestion
 		});
 		store.addTopicDomain(tlbTopic.id, "computer_architecture");
 
+		// Seed approved prerequisite chain: virtual-memory -> page-tables -> tlb-cache
+		const ptTopic = store.findTopicByCanonicalKey("doc_a", "page-tables")!;
+		store.addRelation({
+			source_topic_id: ptTopic.id,
+			target_topic_id: tlbTopic.id,
+			relation_type: "prerequisite_of",
+			status: "approved",
+		});
+
 		const linkReport = await suggestCrossBookLinks(store, llm, "doc_a", "doc_b");
 		assert.equal(linkReport.suggested_count, 1);
 		assert.equal(linkReport.skipped_cycles, 1);
+		assert.equal(linkReport.skipped_intrabook, 1);
 
 		const pending = store.listRelations({ status: "suggested" });
 		assert.equal(pending.length, 1);
@@ -376,6 +396,574 @@ test("Engine edge cases: cycle rejection, canonical merge, cross-book suggestion
 		const diag = getDiagnosticsReport(store);
 		assert.equal(diag.slow_topics.length, 1);
 		assert.equal(diag.slow_topics[0]!.topic_id, vmTopic.id);
+	} finally {
+		store.close();
+	}
+});
+
+test("ingestBundleIntoStore skips malformed LLM relations and non-string domains without crashing", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const bundle = {
+			schema_version: 1,
+			document: {
+				id: "doc_malformed",
+				title: "Malformed Test",
+				file_path: "/tmp/malformed.md",
+				checksum: "ccc",
+				domain_area: "operating_systems",
+				total_pages: 1,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{
+					id: "doc_malformed_c0000",
+					chunk_index: 0,
+					section_ref: "Intro",
+					heading_path: ["Intro"],
+					page_start: 1,
+					page_end: 1,
+					content: "OS acts as a resource manager.",
+					char_count: 30,
+					token_estimate: 8,
+				},
+			],
+		};
+		const llm = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					topics: [
+						{ title: "Resource Manager", canonical_key: "resource-manager", summary: "OS role", domains: [null, 123, "systems"] },
+					],
+					relations: [
+						{ source_key: "resource-manager" }, // missing target_key & relation_type
+						{ target_key: "resource-manager", relation_type: "related_to" }, // missing source_key
+						{ source_key: "resource-manager", target_key: "intro", relation_type: null }, // non-string relation_type
+					],
+				}),
+			],
+		});
+
+		const report = await ingestBundleIntoStore(store, bundle, llm);
+		assert.equal(report.topics_created, 1);
+	} finally {
+		store.close();
+	}
+});
+
+test("ingestBundleIntoStore skips front-matter chunks when skipFrontMatter is true and normalizes snake_case titles", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const bundle = {
+			schema_version: 1,
+			document: {
+				id: "doc_frontmatter",
+				title: "OSTEP Book",
+				file_path: "/tmp/ostep.md",
+				checksum: "ddd",
+				domain_area: "operating_systems",
+				total_pages: 3,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{
+					id: "doc_frontmatter_c0000",
+					chunk_index: 0,
+					section_ref: "Contents",
+					heading_path: ["Contents"],
+					page_start: 1,
+					page_end: 1,
+					content: "Chapter 1 ... Chapter 2 ...",
+					char_count: 27,
+					token_estimate: 7,
+				},
+				{
+					id: "doc_frontmatter_c0001",
+					chunk_index: 1,
+					section_ref: "Preface",
+					heading_path: ["Preface"],
+					page_start: 2,
+					page_end: 2,
+					content: "Welcome to OSTEP.",
+					char_count: 17,
+					token_estimate: 5,
+				},
+				{
+					id: "doc_frontmatter_c0002",
+					chunk_index: 2,
+					section_ref: "02 Introduction to Operating Systems",
+					heading_path: ["02 Introduction to Operating Systems"],
+					page_start: 3,
+					page_end: 3,
+					content: "Reliability and persistence are central.",
+					char_count: 40,
+					token_estimate: 10,
+				},
+			],
+		};
+
+		const llm = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					topics: [{ title: "system_reliability", canonical_key: "system-reliability", summary: "Fault tolerance." }],
+					relations: [],
+				}),
+			],
+		});
+
+		const report = await ingestBundleIntoStore(store, bundle, llm, { skipFrontMatter: true });
+		assert.equal(llm.calls.length, 1);
+		assert.equal(report.chunks_skipped_front_matter, 2);
+		assert.equal(report.topics_created, 1);
+		const topic = store.findTopicByCanonicalKey("doc_frontmatter", "system-reliability")!;
+		assert.equal(topic.title, "System Reliability");
+	} finally {
+		store.close();
+	}
+});
+
+test("getDiagnosticsReport returns sorted FSRS due_reviews and due_count", () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const tOld = store.upsertTopic({ id: "t_old", title: "Old Overdue" });
+		const tMid = store.upsertTopic({ id: "t_mid", title: "Mid Overdue" });
+		const tFuture = store.upsertTopic({ id: "t_future", title: "Future Review" });
+		for (const t of [tOld, tMid, tFuture]) {
+			store.addTopicDomain(t.id, "operating_systems");
+		}
+
+		store.recordAttempt({
+			topic_id: tOld.id,
+			mode_id: "active_recall",
+			timestamp: "2026-11-10T10:00:00Z",
+			duration_ms: 5000,
+			self_rating: 4,
+		});
+		store.recordAttempt({
+			topic_id: tMid.id,
+			mode_id: "active_recall",
+			timestamp: "2026-11-28T10:00:00Z",
+			duration_ms: 5000,
+			self_rating: 4,
+		});
+		store.recordAttempt({
+			topic_id: tFuture.id,
+			mode_id: "active_recall",
+			timestamp: "2026-12-06T10:00:00Z",
+			duration_ms: 5000,
+			self_rating: 4,
+		});
+
+		const diag = getDiagnosticsReport(store, { now: new Date("2026-12-06T12:00:00Z") });
+		assert.equal(diag.due_count, 2);
+		assert.equal(diag.due_reviews.length, 2);
+		assert.equal(diag.due_reviews[0]!.topic_id, "t_old");
+		assert.equal(diag.due_reviews[1]!.topic_id, "t_mid");
+		assert.ok(diag.due_reviews[0]!.fsrs.overdue_days > diag.due_reviews[1]!.fsrs.overdue_days);
+	} finally {
+		store.close();
+	}
+});
+
+test("Multi-book OSTEP <-> CSAPP: deterministic cross-linking, curation, and interleaving", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const ostepBundle = {
+			schema_version: 1,
+			document: {
+				id: "doc_ostep",
+				title: "OSTEP Virtualization",
+				file_path: "/tmp/ostep.md",
+				checksum: "ostep1",
+				domain_area: "operating_systems",
+				total_pages: 3,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{
+					id: "ostep_c0",
+					chunk_index: 0,
+					section_ref: "Virtual Memory",
+					heading_path: ["Virtual Memory"],
+					page_start: 1,
+					page_end: 1,
+					content: "OS virtualizes memory per process.",
+					char_count: 35,
+					token_estimate: 8,
+				},
+				{
+					id: "ostep_c1",
+					chunk_index: 1,
+					section_ref: "Page Tables",
+					heading_path: ["Page Tables"],
+					page_start: 2,
+					page_end: 2,
+					content: "Linear and multi-level page tables map virtual pages.",
+					char_count: 53,
+					token_estimate: 12,
+				},
+				{
+					id: "ostep_c2",
+					chunk_index: 2,
+					section_ref: "TLB Caching",
+					heading_path: ["TLB Caching"],
+					page_start: 3,
+					page_end: 3,
+					content: "The TLB caches address translations in hardware.",
+					char_count: 48,
+					token_estimate: 10,
+				},
+			],
+		};
+
+		const csappBundle = {
+			schema_version: 1,
+			document: {
+				id: "doc_csapp",
+				title: "CSAPP Systems",
+				file_path: "/tmp/csapp.md",
+				checksum: "csapp1",
+				domain_area: "computer_architecture",
+				total_pages: 3,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{
+					id: "csapp_c0",
+					chunk_index: 0,
+					section_ref: "Virtual Memory",
+					heading_path: ["Virtual Memory"],
+					page_start: 1,
+					page_end: 1,
+					content: "Hardware + OS cooperation for virtual address spaces.",
+					char_count: 53,
+					token_estimate: 12,
+				},
+				{
+					id: "csapp_c1",
+					chunk_index: 1,
+					section_ref: "Multi-Level Page Tables",
+					heading_path: ["Multi-Level Page Tables"],
+					page_start: 2,
+					page_end: 2,
+					content: "Core i7 four-level page table walk.",
+					char_count: 35,
+					token_estimate: 9,
+				},
+				{
+					id: "csapp_c2",
+					chunk_index: 2,
+					section_ref: "TLB Address Translation",
+					heading_path: ["TLB Address Translation"],
+					page_start: 3,
+					page_end: 3,
+					content: "TLB set index and tag lookup during address translation.",
+					char_count: 56,
+					token_estimate: 12,
+				},
+			],
+		};
+
+		await ingestBundleIntoStore(store, ostepBundle, undefined, { useLlm: false });
+		await ingestBundleIntoStore(store, csappBundle, undefined, { useLlm: false });
+
+		const linkReport = suggestCrossBookLinksDeterministic(store, "doc_ostep", "doc_csapp");
+		assert.ok(linkReport.suggested_count >= 2);
+		assert.ok(linkReport.candidates_evaluated >= 2);
+
+		const suggested = store.listRelations({ status: "suggested" });
+		assert.equal(suggested.length, linkReport.suggested_count);
+		for (const rel of suggested) {
+			const src = store.getTopic(rel.source_topic_id)!;
+			const tgt = store.getTopic(rel.target_topic_id)!;
+			assert.notEqual(src.document_id, tgt.document_id);
+		}
+
+		// Approve the Virtual Memory cross-book link and verify interleaving sees the neighbor from CSAPP
+		const ostepVm = store.findTopicByCanonicalKey("doc_ostep", "virtual-memory")!;
+		const vmRel = suggested.find(
+			(r) => r.source_topic_id === ostepVm.id || r.target_topic_id === ostepVm.id,
+		)!;
+		assert.ok(vmRel);
+		store.updateRelationStatus(vmRel.id, "approved");
+
+		const llm = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					prompt: "Compare OSTEP Virtual Memory abstraction with CSAPP hardware address translation.",
+					expected_points: ["OS policy vs hardware MMU"],
+				}),
+			],
+		});
+		const challenge = await generateStudyChallenge(store, llm, ostepVm.id, "interleaving");
+		assert.match(challenge.prompt, /OSTEP.*CSAPP/);
+		const promptUserMsg = llm.calls[0]!.messages[1]!.content;
+		assert.match(promptUserMsg, /Virtual Memory/);
+	} finally {
+		store.close();
+	}
+});
+
+test("Gap-targeted study: persists missing_concepts, prioritizes gap-relevant chunks, and clears gaps after mastery", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const bundle = {
+			schema_version: 1,
+			document: {
+				id: "doc_gaps",
+				title: "OSTEP Paging",
+				file_path: "/tmp/gaps.md",
+				checksum: "gaps1",
+				domain_area: "operating_systems",
+				total_pages: 5,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{ id: "c0", chunk_index: 0, section_ref: "Sec 1", heading_path: ["Sec 1"], page_start: 1, page_end: 1, content: "Basic paging overview.", char_count: 22, token_estimate: 6 },
+				{ id: "c1", chunk_index: 1, section_ref: "Sec 2", heading_path: ["Sec 2"], page_start: 2, page_end: 2, content: "Address space layout and VPN bits.", char_count: 34, token_estimate: 9 },
+				{ id: "c2", chunk_index: 2, section_ref: "Sec 3", heading_path: ["Sec 3"], page_start: 3, page_end: 3, content: "Valid and protection bits in PTE.", char_count: 33, token_estimate: 9 },
+				{ id: "c3", chunk_index: 3, section_ref: "Sec 4", heading_path: ["Sec 4"], page_start: 4, page_end: 4, content: "On multiprocessors, TLB shootdown uses IPI interrupts to flush stale entries.", char_count: 77, token_estimate: 16 },
+				{ id: "c4", chunk_index: 4, section_ref: "Sec 5", heading_path: ["Sec 5"], page_start: 5, page_end: 5, content: "ASID tags in hardware TLBs.", char_count: 27, token_estimate: 7 },
+			],
+		};
+		await ingestBundleIntoStore(store, bundle, undefined, { useLlm: false });
+		const topic = store.upsertTopic({
+			id: "top_tlb_gaps",
+			title: "TLB Multiprocessor Consistency",
+			summary: "Keeping TLBs consistent across cores.",
+			document_id: "doc_gaps",
+		});
+		for (const cid of ["c0", "c1", "c2", "c3", "c4"]) {
+			store.linkTopicChunk(topic.id, cid, 1.0);
+		}
+
+		// Prioritized chunk selection puts chunk c3 into top 3 when TLB shootdown / IPI is an unresolved gap
+		const linkedChunks = store.getChunksForTopic(topic.id);
+		const selected = selectRelevantChunks(linkedChunks, ["TLB shootdown via IPI"], 3);
+		assert.equal(selected.length, 3);
+		assert.ok(selected.some((c) => c.id === "c3"));
+
+		// Unresolved gap extraction accumulates and clears on strong success with empty missing_concepts
+		store.recordAttempt({
+			topic_id: topic.id,
+			mode_id: "active_recall",
+			timestamp: "2026-12-06T12:00:00Z",
+			duration_ms: 10_000,
+			self_rating: 2,
+			ai_outcome: "partial",
+			ai_score: 0.5,
+			missing_concepts: ["TLB shootdown via IPI", "Stale cache flush"],
+		});
+		store.recordAttempt({
+			topic_id: topic.id,
+			mode_id: "self_explanation",
+			timestamp: "2026-12-06T12:01:00Z",
+			duration_ms: 9_000,
+			self_rating: 2,
+			ai_outcome: "partial",
+			ai_score: 0.6,
+			missing_concepts: ["tlb shootdown via ipi"],
+		});
+		assert.deepEqual(extractUnresolvedGaps(store.listAttempts({ topicId: topic.id })), [
+			"Stale cache flush",
+			"tlb shootdown via ipi",
+		]);
+
+		const llm = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					prompt: "How does the OS perform a TLB shootdown across cores using an IPI?",
+					expected_points: ["IPI broadcast", "Invalidate stale TLB entries"],
+				}),
+			],
+		});
+		await generateStudyChallenge(store, llm, topic.id, "self_explanation");
+		const sentUserMsg = llm.calls[0]!.messages[1]!.content;
+		assert.match(sentUserMsg, /Unresolved Missing Concepts to Target:/);
+		assert.match(sentUserMsg, /tlb shootdown via ipi/i);
+		assert.match(sentUserMsg, /IPI interrupts to flush stale entries/);
+
+		commitStudyAttempt(store, {
+			topic_id: topic.id,
+			mode_id: "practical_transfer",
+			duration_ms: 8_000,
+			self_rating: 4,
+			ai_outcome: "success",
+			ai_score: 0.92,
+			missing_concepts: [],
+		});
+		assert.deepEqual(extractUnresolvedGaps(store.listAttempts({ topicId: topic.id })), []);
+	} finally {
+		store.close();
+	}
+});
+
+test("Blind practice challenge instructs LLM not to reveal topic title", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const topic = store.upsertTopic({
+			id: "top_blind_tlb",
+			title: "Translation Lookaside Buffer",
+			summary: "Hardware cache for page translations.",
+		});
+		const llm = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					prompt: "Why does a context switch between processes often require flushing or tagging cached translations?",
+					expected_points: ["Address translation cache invalidation", "ASIDs"],
+				}),
+			],
+		});
+		const challenge = await generateStudyChallenge(store, llm, topic.id, "practical_transfer", {
+			blind: true,
+		});
+		assert.equal(challenge.blind, true);
+		assert.match(llm.calls[0]!.messages[0]!.content, /BLIND PRACTICE MODE/);
+	} finally {
+		store.close();
+	}
+});
+
+test("suggestCrossBookLinks repairs misaligned JSON schema, resolves canonical keys, and tracks unknown IDs", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		store.upsertDocumentBundle({
+			schema_version: 1,
+			document: {
+				id: "doc_ostep_rep",
+				title: "OSTEP",
+				file_path: "/tmp/o.md",
+				checksum: "o1",
+				domain_area: "operating_systems",
+				total_pages: 1,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [],
+		});
+		store.upsertDocumentBundle({
+			schema_version: 1,
+			document: {
+				id: "doc_csapp_rep",
+				title: "CSAPP",
+				file_path: "/tmp/c.md",
+				checksum: "c1",
+				domain_area: "computer_architecture",
+				total_pages: 1,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [],
+		});
+		const oTlb = store.upsertTopic({
+			title: "TLB Miss",
+			canonical_key: "tlb-miss",
+			document_id: "doc_ostep_rep",
+		});
+		const cTlb = store.upsertTopic({
+			title: "TLB Miss Handling",
+			canonical_key: "tlb-miss-handling",
+			document_id: "doc_csapp_rep",
+		});
+
+		const llm = new FakeLlmProvider({
+			responses: [
+				// Turn 1 mimics a single topic object instead of { links: [...] }
+				JSON.stringify({ id: oTlb.id, title: oTlb.title }),
+				// Repair turn returns schema-valid { links: [...] } with bracketed/canonical refs + one unknown ref
+				JSON.stringify({
+					links: [
+						{
+							source_topic_id: `[${oTlb.id}]`,
+							target_topic_id: cTlb.canonical_key,
+							relation_type: "related_to",
+							confidence: 0.9,
+							rationale: "Both cover TLB miss resolution",
+						},
+						{
+							source_topic_id: "top_does_not_exist",
+							target_topic_id: cTlb.id,
+							relation_type: "related_to",
+						},
+					],
+				}),
+			],
+		});
+
+		const res = await suggestCrossBookLinks(store, llm, "doc_ostep_rep", "doc_csapp_rep");
+		assert.equal(llm.calls.length, 2);
+		assert.equal(res.suggested_count, 1);
+		assert.equal(res.skipped_unknown, 1);
+	} finally {
+		store.close();
+	}
+});
+
+test("ingestBundleIntoStore enforces per-chunk topic cap and prompt prioritizes coarse concepts + prerequisite_of edges", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const bundle = {
+			schema_version: 1,
+			document: {
+				id: "doc_cap",
+				title: "OSTEP TLB",
+				file_path: "/tmp/tlb.md",
+				checksum: "cap1",
+				domain_area: "operating_systems",
+				total_pages: 1,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{
+					id: "c0",
+					chunk_index: 0,
+					section_ref: "TLB Bits",
+					heading_path: ["TLB Bits"],
+					page_start: 1,
+					page_end: 1,
+					content: "MIPS TLB entries contain VPN, PFN, ASID, Global, Dirty, and Valid bits.",
+					char_count: 72,
+					token_estimate: 18,
+				},
+			],
+		};
+		const llm = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					topics: [
+						{ title: "Topic One", canonical_key: "topic-one", summary: "First" },
+						{ title: "Topic Two", canonical_key: "topic-two", summary: "Second" },
+						{ title: "Topic Three", canonical_key: "topic-three", summary: "Third" },
+						{ title: "Topic Four", canonical_key: "topic-four", summary: "Fourth" },
+						{ title: "Topic Five Too Noisy", canonical_key: "topic-five", summary: "Fifth" },
+						{ title: "Topic Six Too Noisy", canonical_key: "topic-six", summary: "Sixth" },
+					],
+					relations: [],
+				}),
+			],
+		});
+
+		const report = await ingestBundleIntoStore(store, bundle, llm);
+		assert.equal(report.topics_created, 4);
+		assert.equal(store.findTopicByCanonicalKey("doc_cap", "topic-five"), null);
+		const sysPrompt = llm.calls[0]!.messages[0]!.content;
+		assert.match(sysPrompt, /at most 2-3 core/i);
+		assert.match(sysPrompt, /homework/i);
+		assert.match(sysPrompt, /prerequisite_of/);
 	} finally {
 		store.close();
 	}

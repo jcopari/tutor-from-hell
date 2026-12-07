@@ -196,6 +196,40 @@ class ExtractorTests(unittest.TestCase):
                 self.assertEqual(err_proc.returncode, 1)
                 self.assertIn("tfh-extract error:", err_proc.stderr)
 
+    def test_pdf_page_range_extraction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = Path(tmp) / "ostep_range.pdf"
+            _build_sample_ostep_pdf(pdf_path)
+
+            bundle = extract_file(pdf_path, domain_area="operating_systems", page_range=(2, 3))
+            self.assertEqual(len(bundle.chunks), 2)
+            self.assertEqual(bundle.chunks[0].page_start, 2)
+            self.assertEqual(bundle.chunks[0].page_end, 2)
+            self.assertEqual(bundle.chunks[0].section_ref, "Virtualization > Limited Direct Execution")
+            self.assertEqual(bundle.chunks[1].page_start, 3)
+            self.assertEqual(bundle.chunks[1].section_ref, "Virtualization > CPU Scheduling")
+
+            ok_proc = subprocess.run(
+                [sys.executable, "-m", "tfh_extractor.cli", str(pdf_path), "--domain", "operating_systems", "--pages", "2-3"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stderr)
+            cli_data = json.loads(ok_proc.stdout)
+            self.assertEqual(len(cli_data["chunks"]), 2)
+            self.assertEqual(cli_data["chunks"][0]["page_start"], 2)
+
+            for bad_range in ["5-2", "0-2", "1-99", "abc"]:
+                bad_proc = subprocess.run(
+                    [sys.executable, "-m", "tfh_extractor.cli", str(pdf_path), "--domain", "operating_systems", "--pages", bad_range],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(bad_proc.returncode, 1)
+                self.assertIn("tfh-extract error:", bad_proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
