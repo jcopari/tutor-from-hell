@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 
 export interface LineReader {
 	question(prompt?: string): Promise<string | null>;
+	write(text: string): void;
 	close(): void;
 }
 
@@ -53,6 +54,9 @@ export function createLineReader(
 				waiters.push(resolve);
 			});
 		},
+		write(text: string): void {
+			output.write(text);
+		},
 		close(): void {
 			closed = true;
 			rl.close();
@@ -64,30 +68,45 @@ export interface MultilineAnswerOptions {
 	delimiter?: string;
 	allowEditCommand?: boolean;
 	onEdit?: () => string;
+	onSideQuestion?: (question: string) => Promise<string>;
 }
 
 /**
  * Read a multi-line answer until a delimiter line ('.' or 'END' by default, or custom --delimiter)
  * or EOF, preserving blank lines. Typing '/edit' on the first line delegates to external editor.
+ * Typing '/ask <question>' queries the tutor side-chat without polluting the answer buffer.
  */
 export async function readMultilineAnswer(
 	reader: LineReader,
 	opts: MultilineAnswerOptions = {},
 ): Promise<string> {
 	const custom = opts.delimiter?.trim();
+	const askHint = opts.onSideQuestion ? ", or '/ask <question>'" : "";
 	const firstPrompt = custom
-		? `Your answer (multi-line; type '${custom}' on its own line to submit):\n> `
-		: "Your answer (multi-line; type '.' or 'END' on its own line to submit, or '/edit' for $EDITOR):\n> ";
+		? `Your answer (multi-line; type '${custom}' on its own line to submit${askHint}):\n> `
+		: `Your answer (multi-line; type '.' or 'END' on its own line to submit, '/edit' for $EDITOR${askHint}):\n> `;
 
 	const lines: string[] = [];
+	let shownFirstPrompt = false;
 	while (true) {
-		const line = await reader.question(lines.length === 0 ? firstPrompt : "> ");
+		const line = await reader.question(shownFirstPrompt ? "> " : firstPrompt);
+		shownFirstPrompt = true;
 		if (line === null) {
 			break;
 		}
 		const trimmed = line.trim();
 		if (lines.length === 0 && opts.allowEditCommand !== false && opts.onEdit && trimmed === "/edit") {
 			return opts.onEdit();
+		}
+		if (opts.onSideQuestion && (trimmed === "/ask" || trimmed.startsWith("/ask "))) {
+			const question = trimmed.slice(4).trim();
+			if (!question) {
+				reader.write("Usage: /ask <question>\n");
+			} else {
+				const reply = await opts.onSideQuestion(question);
+				reader.write(`\n[Tutor side-chat] ${reply}\n\n`);
+			}
+			continue;
 		}
 		if (custom ? trimmed === custom : trimmed === "." || trimmed === "END") {
 			break;

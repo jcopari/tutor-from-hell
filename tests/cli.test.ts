@@ -55,6 +55,7 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		assert.equal(helpRes.code, 0);
 		assert.match(helpRes.stdout, /Usage:/);
 		assert.match(helpRes.stdout, /tfh serve/);
+		assert.match(helpRes.stdout, /tfh teach/);
 		assert.match(helpRes.stdout, /--no-think/);
 		assert.match(helpRes.stdout, /--editor/);
 		assert.match(helpRes.stdout, /--delimiter/);
@@ -465,18 +466,20 @@ writeFileSync(p, head + "\\nEditor line 1\\n\\nEditor line 2\\n", "utf-8");
 			messages?: Array<{ role: string; content: string }>;
 		};
 		const joined = (body.messages ?? []).map((m) => m.content).join("\n");
-		const content = joined.includes("Learner's Answer:")
-			? JSON.stringify({
-					ai_outcome: "success",
-					ai_score: 0.9,
-					missing_concepts: [],
-					feedback: "Clear explanation.",
-					reference_answer: "Boot-time kernel initialization.",
-				})
-			: JSON.stringify({
-					prompt: "Explain LDE trap table.",
-					expected_points: ["kernel boot init"],
-				});
+		const content = joined.includes("Learner's Side Question:")
+			? "Hint: think about which table maps trap numbers to kernel handlers during boot."
+			: joined.includes("Learner's Answer:")
+				? JSON.stringify({
+						ai_outcome: "success",
+						ai_score: 0.9,
+						missing_concepts: [],
+						feedback: "Clear explanation.",
+						reference_answer: "Boot-time kernel initialization.",
+					})
+				: JSON.stringify({
+						prompt: "Explain LDE trap table.",
+						expected_points: ["kernel boot init"],
+					});
 		res.writeHead(200, { "content-type": "application/json" });
 		res.end(JSON.stringify({ choices: [{ message: { content } }] }));
 	});
@@ -551,6 +554,17 @@ writeFileSync(p, head + "\\nEditor line 1\\n\\nEditor line 2\\n", "utf-8");
 			assert.equal(attempts[1]!.user_response, "Editor line 1\n\nEditor line 2");
 			assert.equal(attempts[1]!.confidence_pre, 3);
 			assert.equal(attempts[2]!.confidence_pre, 2);
+
+			// Side-chat /ask during tfh study
+			const resAsk = await runStudyWithInput(
+				["study", topic.id, "--provider", "openai-compat", "--model", "mock-m"],
+				"/ask What does kernel boot setup do?\nUser answer about trap table.\n.\n3\n3\nAsked a clarifying question\n",
+			);
+			assert.equal(resAsk.code, 0, resAsk.stderr);
+			assert.match(resAsk.stdout, /\[Tutor side-chat\]/);
+			const afterAskAttempts = checkStore.listAttempts({ topicId: topic.id });
+			assert.equal(afterAskAttempts.length, 4);
+			assert.equal(afterAskAttempts[3]!.user_response, "User answer about trap table.");
 		} finally {
 			checkStore.close();
 		}
@@ -727,6 +741,133 @@ test("CLI goals plan: generates a domain curriculum DAG from an objective agains
 		} finally {
 			if (origBase === undefined) delete process.env.TFH_API_BASE;
 			else process.env.TFH_API_BASE = origBase;
+		}
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("CLI teach: supports --plan --json and interactive step-by-step repair loop against mock LLM", async () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-teach-cli-"));
+	const dbPath = path.join(tmpDir, "teach.db");
+
+	const store = new TutorStore(dbPath);
+	const topic = store.upsertTopic({
+		id: "top_cli_teach",
+		title: "TLB Reach",
+		summary: "Memory coverage = entries * page size.",
+	});
+	store.addTopicDomain(topic.id, "operating_systems", 1);
+	store.close();
+
+	let checkAttempt = 0;
+	const server = http.createServer(async (req, res) => {
+		const chunks: Buffer[] = [];
+		for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+		const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as {
+			messages?: Array<{ content: string }>;
+		};
+		const joined = (body.messages ?? []).map((m) => m.content).join("\n");
+		let content: string;
+		if (joined.includes("Learner's Side Question:")) {
+			content = "TLB reach is simply num_entries * page_size.";
+		} else if (joined.includes("Learner's Answer to Micro-Check:")) {
+			checkAttempt++;
+			content =
+				checkAttempt === 1
+					? JSON.stringify({
+							understood: false,
+							score: 0.3,
+							feedback: "Missed page size factor.",
+							missing_concepts: ["Page size multiplication"],
+							repair_explanation: "Reach equals TLB entries times page size, so huge pages expand reach.",
+							follow_up_question: "So why do 2MB huge pages reduce TLB misses?",
+						})
+					: JSON.stringify({
+							understood: true,
+							score: 0.9,
+							feedback: "Exactly right!",
+							missing_concepts: [],
+							repair_explanation: "",
+							follow_up_question: "",
+						});
+		} else {
+			content = JSON.stringify({
+				lesson_goal: "Master TLB Reach.",
+				steps: [
+					{
+						title: "Defining TLB Reach",
+						explanation: "TLB Reach = entries * page size.",
+						micro_check: "How can we double TLB reach without adding hardware entries?",
+						expected_points: ["Double the page size"],
+					},
+				],
+			});
+		}
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+	const addr = server.address() as { port: number };
+
+	try {
+		const origBase = process.env.TFH_API_BASE;
+		process.env.TFH_API_BASE = `http://127.0.0.1:${addr.port}/v1`;
+		try {
+			const planRes = await runCli(
+				["teach", topic.id, "--plan", "--provider", "openai-compat", "--model", "mock-m", "--json"],
+				dbPath,
+			);
+			assert.equal(planRes.code, 0, planRes.stderr);
+			const planJson = JSON.parse(planRes.stdout) as { steps: Array<{ title: string }> };
+			assert.equal(planJson.steps.length, 1);
+		} finally {
+			if (origBase === undefined) delete process.env.TFH_API_BASE;
+			else process.env.TFH_API_BASE = origBase;
+		}
+
+		const teachOut = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+			const child = spawn(
+				process.execPath,
+				[CLI_PATH, "teach", topic.id, "--provider", "openai-compat", "--model", "mock-m"],
+				{
+					env: {
+						...process.env,
+						TFH_DB_PATH: dbPath,
+						TFH_API_BASE: `http://127.0.0.1:${addr.port}/v1`,
+					},
+					stdio: ["pipe", "pipe", "pipe"],
+				},
+			);
+			let stdout = "";
+			let stderr = "";
+			child.stdout.on("data", (d) => {
+				stdout += String(d);
+			});
+			child.stderr.on("data", (d) => {
+				stderr += String(d);
+			});
+			child.once("exit", (code) => resolve({ code, stdout, stderr }));
+			child.stdin.write(
+				"/ask Reminder on formula?\nAdd cache lines?\n.\nIncrease page size!\n.\n3\nLearned huge pages relation\n",
+			);
+			child.stdin.end();
+		});
+
+		assert.equal(teachOut.code, 0, teachOut.stderr);
+		assert.match(teachOut.stdout, /Guided Lesson: TLB Reach/);
+		assert.match(teachOut.stdout, /\[Tutor side-chat\]/);
+		assert.match(teachOut.stdout, /Repair explanation:/);
+		assert.match(teachOut.stdout, /Saved! Topic mastery:/);
+
+		const checkStore = new TutorStore(dbPath);
+		try {
+			const atts = checkStore.listAttempts({ topicId: topic.id });
+			assert.equal(atts.length, 1);
+			assert.equal(atts[0]!.mode_id, "self_explanation");
+		} finally {
+			checkStore.close();
 		}
 	} finally {
 		await new Promise<void>((resolve) => server.close(() => resolve()));

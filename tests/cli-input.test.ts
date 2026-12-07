@@ -105,6 +105,41 @@ test("readMultilineAnswer preserves blank lines, supports default and custom del
 		assert.equal(answer, "Edited response");
 		reader.close();
 	}
+
+	// '/ask <question>' invokes side-chat without polluting answer buffer
+	{
+		const input = new PassThrough();
+		const output = new PassThrough();
+		let written = "";
+		output.on("data", (chunk) => {
+			written += String(chunk);
+		});
+		const reader = createLineReader(input, output);
+		input.write(
+			"/ask Wait what does ASID stand for?\n" +
+				"Part one of answer\n" +
+				"/ask\n" +
+				"/ask Does context switch flush non-global TLB?\n" +
+				"Part two of answer\n.\n",
+		);
+		input.end();
+
+		const asked: string[] = [];
+		const answer = await readMultilineAnswer(reader, {
+			onSideQuestion: async (q) => {
+				asked.push(q);
+				return `Side reply to: ${q}`;
+			},
+		});
+		assert.deepEqual(asked, [
+			"Wait what does ASID stand for?",
+			"Does context switch flush non-global TLB?",
+		]);
+		assert.equal(answer, "Part one of answer\nPart two of answer");
+		assert.match(written, /\[Tutor side-chat\] Side reply to: Wait what does ASID stand for\?/);
+		assert.match(written, /Usage: \/ask <question>/);
+		reader.close();
+	}
 });
 
 test("splitEditorCommand splits binary, flags, and quoted arguments", () => {

@@ -3,6 +3,7 @@ import { parseArgs } from "node:util";
 import { exportForLearnHarness, importLearnHarnessGraph } from "../bridge/learnharness.ts";
 import { handleGraphCommand } from "./graph-cmd.ts";
 import { handleProbeCommand, handleStudyCommand } from "./study-cmd.ts";
+import { handleTeachCommand } from "./teach-cmd.ts";
 import {
 	generateGoalCurriculum,
 	getDiagnosticsReport,
@@ -32,6 +33,7 @@ Usage:
   tfh goals plan <objective> [--domain <area>] [--target <0..1>] [--weight <n>] [--max-topics <n>] [--model <name>] [--no-think] [--json]
   tfh roadmap [--domain <area>] [--doc <id>] [--due] [--limit <n>] [--json]
   tfh study [<topic-id>] [--mode auto|active_recall|self_explanation|interleaving|practical_transfer] [--blind] [--editor] [--delimiter <token>] [--model <name>] [--no-think]
+  tfh teach [<topic-id>] [--steps <n>] [--plan] [--model <name>] [--no-think] [--json]
   tfh probe <topic-id> [--plan] [--all] [--max-steps <n>] [--model <name>] [--no-think] [--json]
   tfh stats [--topic <id>] [--json]
   tfh export-learnharness --out <dir> [--doc <id>] [--json]
@@ -361,6 +363,11 @@ async function main(): Promise<void> {
 
 		if (cmd === "study") {
 			await handleStudyCommand(store, rest);
+			return;
+		}
+
+		if (cmd === "teach") {
+			await handleTeachCommand(store, rest);
 			return;
 		}
 

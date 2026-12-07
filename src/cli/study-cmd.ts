@@ -14,6 +14,7 @@ import {
 	type StudyModeId,
 } from "../core/index.ts";
 import {
+	answerSideQuestion,
 	buildProbePlan,
 	commitStudyAttempt,
 	diagnoseProbeOutcome,
@@ -112,6 +113,12 @@ export async function handleStudyCommand(store: TutorStore, rest: string[]): Pro
 			: await readMultilineAnswer(reader, {
 					delimiter: values.delimiter,
 					onEdit: () => openExternalEditor({ headerLines }),
+					onSideQuestion: (q) =>
+						answerSideQuestion(store, llm, challenge.topic.id, q, {
+							modeId: challenge.mode_id,
+							activePrompt: challenge.prompt,
+							blind: blindMode,
+						}),
 				});
 		const durationMs = Date.now() - startedAt;
 

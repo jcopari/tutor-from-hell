@@ -10,7 +10,11 @@ import {
 } from "../core/index.ts";
 import type { LlmProvider } from "../llm/index.ts";
 import type { TutorStore } from "../store/sqlite.ts";
-import { buildEvaluationMessages, buildStudyChallengeMessages } from "./prompts.ts";
+import {
+	buildEvaluationMessages,
+	buildSideQuestionMessages,
+	buildStudyChallengeMessages,
+} from "./prompts.ts";
 
 export interface StudyChallenge {
 	topic: Topic;
@@ -234,4 +238,36 @@ export function commitStudyAttempt(
 	},
 ): { attempt: Attempt; mastery: TopicMastery } {
 	return store.recordAttempt(input);
+}
+
+/**
+ * Answer a clarifying mid-session question without mutating study attempt history.
+ */
+export async function answerSideQuestion(
+	store: TutorStore,
+	llm: LlmProvider,
+	topicId: string,
+	question: string,
+	opts: { modeId?: StudyModeId; activePrompt?: string; blind?: boolean } = {},
+): Promise<string> {
+	const cleanQuestion = question.trim();
+	if (!cleanQuestion) {
+		throw new Error("Question cannot be empty.");
+	}
+	const topic = store.getTopic(topicId);
+	if (!topic) {
+		throw new Error(`Topic not found: ${topicId}`);
+	}
+	const chunks = store.getChunksForTopic(topicId);
+	const raw = await llm.chat(
+		buildSideQuestionMessages({
+			topic,
+			modeId: opts.modeId,
+			activePrompt: opts.activePrompt,
+			question: cleanQuestion,
+			chunks,
+			blind: Boolean(opts.blind),
+		}),
+	);
+	return raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
 }

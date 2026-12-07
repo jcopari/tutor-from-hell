@@ -275,3 +275,134 @@ export function buildGoalCurriculumMessages(params: {
 		},
 	];
 }
+
+export function buildSideQuestionMessages(params: {
+	topic: Topic;
+	modeId?: StudyModeId;
+	activePrompt?: string;
+	question: string;
+	chunks: ReadonlyArray<Chunk>;
+	blind?: boolean;
+}): ChatMessage[] {
+	const chunkBlock =
+		params.chunks.length > 0
+			? params.chunks
+					.slice(0, 2)
+					.map((c) => `[${params.blind ? "Source Excerpt" : `${c.section_ref}, pp. ${c.page_start}-${c.page_end}`}]\n${c.content}`)
+					.join("\n\n---\n\n")
+			: "(No source chunks linked.)";
+
+	const blindRule = params.blind
+		? "BLIND PRACTICE MODE: NEVER state the topic title or textbook section name verbatim.\n"
+		: "";
+
+	return [
+		{
+			role: "system",
+			content:
+				"You are a concise, Socratic technical tutor answering a learner's clarifying side-question mid-session.\n" +
+				"Answer in 2 to 5 clear sentences.\n" +
+				"Clarify terminology, notation, or background mechanics WITHOUT giving away the direct solution to the active prompt.\n" +
+				blindRule,
+		},
+		{
+			role: "user",
+			content:
+				(params.blind ? "" : `Topic: ${params.topic.title}\n`) +
+				(params.modeId ? `Mode: ${params.modeId}\n` : "") +
+				(params.activePrompt ? `Active Prompt:\n${params.activePrompt}\n\n` : "") +
+				`Learner's Side Question:\n${params.question}\n\n` +
+				`Reference Excerpt:\n${chunkBlock}`,
+		},
+	];
+}
+
+export function buildLessonPlanMessages(params: {
+	topic: Topic;
+	chunks: ReadonlyArray<Chunk>;
+	neighbors: ReadonlyArray<{ title: string; relation_type: string; summary: string }>;
+	unresolvedGaps?: ReadonlyArray<string>;
+	maxSteps: number;
+}): ChatMessage[] {
+	const chunkBlock =
+		params.chunks.length > 0
+			? params.chunks
+					.slice(0, 3)
+					.map((c) => `[${c.section_ref}, pp. ${c.page_start}-${c.page_end}]\n${c.content}`)
+					.join("\n\n---\n\n")
+			: "(No source chunks linked yet; rely on topic title and summary.)";
+
+	const neighborBlock =
+		params.neighbors.length > 0
+			? params.neighbors.map((n) => `- (${n.relation_type}) ${n.title}: ${n.summary}`).join("\n")
+			: "(none)";
+
+	const gapBlock =
+		params.unresolvedGaps && params.unresolvedGaps.length > 0
+			? `Unresolved Missing Concepts to Cover:\n${params.unresolvedGaps.map((g) => `- ${g}`).join("\n")}\n\n`
+			: "";
+
+	return [
+		{
+			role: "system",
+			content:
+				"You are a step-by-step technical teacher designing a minimal reasoning progression.\n" +
+				`Decompose the topic into at most ${params.maxSteps} atomic, cumulative steps (one mechanism/invariant per step).\n` +
+				"Each step MUST teach the idea concisely in `explanation` and end with ONE crisp `micro_check` question verifying causal understanding before advancing.\n" +
+				"Return valid JSON ONLY matching:\n" +
+				'{\n  "lesson_goal": string,\n  "steps": [{ "title": string, "explanation": string, "micro_check": string, "expected_points": string[] }]\n}',
+		},
+		{
+			role: "user",
+			content:
+				`Target Topic: ${params.topic.title}\n` +
+				`Summary: ${params.topic.summary || "(none)"}\n\n` +
+				gapBlock +
+				`Related Graph Neighbors:\n${neighborBlock}\n\n` +
+				`Source Textbook Evidence:\n${chunkBlock}`,
+		},
+	];
+}
+
+export function buildTeachCheckMessages(params: {
+	topic: Topic;
+	stepTitle: string;
+	explanation: string;
+	microCheck: string;
+	expectedPoints: ReadonlyArray<string>;
+	userResponse: string;
+	chunks: ReadonlyArray<Chunk>;
+	attemptInStep: number;
+}): ChatMessage[] {
+	const chunkBlock =
+		params.chunks.length > 0
+			? params.chunks
+					.slice(0, 2)
+					.map((c) => `[${c.section_ref}, pp. ${c.page_start}-${c.page_end}]\n${c.content}`)
+					.join("\n\n---\n\n")
+			: "(No source chunks linked.)";
+
+	return [
+		{
+			role: "system",
+			content:
+				"You are a guided Socratic teacher checking whether a learner grasped one atomic step before moving on.\n" +
+				"Grade honestly: set `understood: true` ONLY if the learner nailed the causal mechanism.\n" +
+				"If not understood, provide a targeted `repair_explanation` fixing their specific misconception and ONE simpler `follow_up_question`.\n" +
+				"score must be a number in [0.0, 1.0].\n" +
+				"Return valid JSON ONLY matching:\n" +
+				'{\n  "understood": boolean,\n  "score": number,\n  "feedback": string,\n  "missing_concepts": string[],\n  "repair_explanation": string,\n  "follow_up_question": string\n}',
+		},
+		{
+			role: "user",
+			content:
+				`Topic: ${params.topic.title}\n` +
+				`Step: ${params.stepTitle} (attempt #${params.attemptInStep})\n` +
+				`Explanation Given:\n${params.explanation}\n\n` +
+				`Micro-Check Question:\n${params.microCheck}\n\n` +
+				`Expected Points:\n${params.expectedPoints.map((p) => `- ${p}`).join("\n") || "- Core mechanism"}\n\n` +
+				`Learner's Answer to Micro-Check:\n"""\n${params.userResponse}\n"""\n\n` +
+				`Textbook Reference:\n${chunkBlock}`,
+		},
+	];
+}
