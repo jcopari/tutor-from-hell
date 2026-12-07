@@ -1043,3 +1043,110 @@ test("getGraphView centralizes bottleneck calculation, domains, document titles,
 		store.close();
 	}
 });
+
+test("ingestBundleIntoStore supports resume mode with progress events and differentiates cross-book edge types", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const bundle = {
+			schema_version: 1,
+			document: {
+				id: "doc_resume",
+				title: "OSTEP Resume",
+				file_path: "/tmp/res.md",
+				checksum: "res1",
+				domain_area: "operating_systems",
+				total_pages: 2,
+				extracted_at: "2026-12-07T00:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{
+					id: "res_c0",
+					chunk_index: 0,
+					section_ref: "Sec 1",
+					heading_path: ["Sec 1"],
+					page_start: 1,
+					page_end: 1,
+					content: "Paging basics.",
+					char_count: 14,
+					token_estimate: 4,
+				},
+				{
+					id: "res_c1",
+					chunk_index: 1,
+					section_ref: "Sec 2",
+					heading_path: ["Sec 2"],
+					page_start: 2,
+					page_end: 2,
+					content: "TLB shootdown.",
+					char_count: 14,
+					token_estimate: 4,
+				},
+			],
+		};
+
+		const events1: Array<{ index: number; total: number; chunk_id: string }> = [];
+		const llm1 = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					topics: [{ title: "Paging Basics", canonical_key: "paging-basics", summary: "Fixed pages" }],
+					relations: [],
+				}),
+			],
+		});
+		const r1 = await ingestBundleIntoStore(store, bundle, llm1, {
+			maxChunksForLlm: 1,
+			onProgress: (ev) => events1.push({ index: ev.index, total: ev.total, chunk_id: ev.chunk_id }),
+		});
+		assert.equal(r1.topics_created, 1);
+		assert.equal(r1.chunks_skipped_resumed, 0);
+		assert.deepEqual(events1, [{ index: 1, total: 1, chunk_id: "res_c0" }]);
+
+		// Second batch with resume: true skips res_c0 and processes res_c1
+		const events2: Array<{ index: number; total: number; chunk_id: string }> = [];
+		const llm2 = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					topics: [{ title: "TLB Shootdown", canonical_key: "tlb-shootdown", summary: "IPI flush" }],
+					relations: [],
+				}),
+			],
+		});
+		const r2 = await ingestBundleIntoStore(store, bundle, llm2, {
+			resume: true,
+			maxChunksForLlm: 1,
+			onProgress: (ev) => events2.push({ index: ev.index, total: ev.total, chunk_id: ev.chunk_id }),
+		});
+		assert.equal(r2.chunks_skipped_resumed, 1);
+		assert.equal(r2.topics_created, 1);
+		assert.equal(llm2.calls.length, 1);
+		assert.deepEqual(events2, [{ index: 1, total: 1, chunk_id: "res_c1" }]);
+
+		// Verify cross-book prompt explicitly contrasts deepens/contrasts_with/prerequisite_of vs related_to
+		store.upsertDocumentBundle({
+			schema_version: 1,
+			document: {
+				id: "doc_other",
+				title: "CSAPP",
+				file_path: "/tmp/c.md",
+				checksum: "c2",
+				domain_area: "computer_architecture",
+				total_pages: 1,
+				extracted_at: "2026-12-07T00:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [],
+		});
+		store.upsertTopic({ title: "Core i7 MMU", canonical_key: "core-i7-mmu", document_id: "doc_other" });
+		const linkLlm = new FakeLlmProvider({ responses: [JSON.stringify({ links: [] })] });
+		await suggestCrossBookLinks(store, linkLlm, "doc_resume", "doc_other");
+		const linkSys = linkLlm.calls[0]!.messages[0]!.content;
+		assert.match(linkSys, /deepens/);
+		assert.match(linkSys, /contrasts_with/);
+		assert.match(linkSys, /avoid defaulting every link to `related_to`/i);
+	} finally {
+		store.close();
+	}
+});

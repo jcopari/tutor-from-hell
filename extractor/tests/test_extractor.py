@@ -230,6 +230,60 @@ class ExtractorTests(unittest.TestCase):
                 self.assertEqual(bad_proc.returncode, 1)
                 self.assertIn("tfh-extract error:", bad_proc.stderr)
 
+    def test_pdf_toc_chapter_splits_numbered_subsections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = Path(tmp) / "ostep_subsec.pdf"
+            doc = pymupdf.open()
+            p1 = doc.new_page()
+            p1.insert_text(
+                (72, 72),
+                "19 Paging: Faster Translations (TLBs)\n\n"
+                "Chapter overview before numbered subsections.\n\n"
+                "19.1 TLB Basic Algorithm\n"
+                "The hardware extracts VPN and checks the TLB cache first.\n"
+                "A hit yields the PFN immediately.\n\n"
+                "Contents ........... 12.\n"
+                "This sentence starts normally and ends with a period.\n",
+                fontsize=11,
+            )
+            p2 = doc.new_page()
+            p2.insert_text(
+                (72, 72),
+                "19.2 Handling TLB Misses\n"
+                "On a TLB miss the OS or hardware page table walker loads the PTE.\n"
+                "19.2.1 Software Managed TLB\n"
+                "MIPS raises a trap and runs the OS miss handler.\n",
+                fontsize=11,
+            )
+            doc.set_toc([[1, "19 Paging: Faster Translations (TLBs)", 1]])
+            doc.save(pdf_path)
+            doc.close()
+
+            bundle = extract_file(pdf_path, domain_area="operating_systems", title="OSTEP Ch 19")
+            refs = [c.section_ref for c in bundle.chunks]
+            self.assertIn("19 Paging: Faster Translations (TLBs)", refs)
+            self.assertIn("19 Paging: Faster Translations (TLBs) > 19.1 TLB Basic Algorithm", refs)
+            self.assertIn("19 Paging: Faster Translations (TLBs) > 19.2 Handling TLB Misses", refs)
+            self.assertIn(
+                "19 Paging: Faster Translations (TLBs) > 19.2 Handling TLB Misses > 19.2.1 Software Managed TLB",
+                refs,
+            )
+            sub1 = next(c for c in bundle.chunks if "19.1 TLB Basic Algorithm" in c.section_ref)
+            self.assertEqual(sub1.page_start, 1)
+            self.assertEqual(sub1.page_end, 1)
+            self.assertNotIn("19.2 Handling TLB Misses", sub1.content)
+            sub21 = next(c for c in bundle.chunks if "19.2.1 Software Managed TLB" in c.section_ref)
+            self.assertEqual(sub21.page_start, 2)
+            self.assertEqual(sub21.page_end, 2)
+            self.assertEqual(
+                sub21.heading_path,
+                [
+                    "19 Paging: Faster Translations (TLBs)",
+                    "19.2 Handling TLB Misses",
+                    "19.2.1 Software Managed TLB",
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

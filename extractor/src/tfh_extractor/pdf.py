@@ -28,6 +28,8 @@ from .models import (
 NUMBERED_HEADING_RE = re.compile(
     r"^(?:Chapter\s+\d+[:.\s]+.+|\d+(?:\.\d+){0,2}\s+[A-Z][^\n]{2,100})$"
 )
+SUBSECTION_HEADING_RE = re.compile(r"^(\d+(?:\.\d+){1,2})\s+([A-Z][^\n]{2,90})$")
+HEADING_NUMBER_PREFIX_RE = re.compile(r"^(\d+(?:\.\d+)*)\b")
 
 
 @dataclass(slots=True)
@@ -37,6 +39,25 @@ class _SectionBlock:
     page_start: int
     page_end: int
     texts: list[str]
+    page_texts: list[tuple[int, str]] | None = None
+
+
+def _is_numbered_subsection_line(line: str, parent_heading: str | None) -> tuple[str, int] | None:
+    """Detect numbered textbook subheadings (e.g., 19.1 ..., 9.6.1 ...) and return (heading, dot_depth)."""
+    stripped = re.sub(r"\s+", " ", line.strip())
+    if not stripped or len(stripped) > 100 or ".." in stripped or stripped.endswith("."):
+        return None
+    if len(stripped.split()) > 14:
+        return None
+    match = SUBSECTION_HEADING_RE.match(stripped)
+    if not match:
+        return None
+    num_prefix = match.group(1)
+    if parent_heading:
+        parent_match = HEADING_NUMBER_PREFIX_RE.match(parent_heading.strip())
+        if parent_match and parent_match.group(1) == num_prefix:
+            return None
+    return stripped, num_prefix.count(".")
 
 
 def extract_pdf(
@@ -89,7 +110,8 @@ def extract_pdf(
             page_texts.append((page_num, text))
 
         if all_toc_entries:
-            blocks = _group_pages_by_toc(page_texts, all_toc_entries, doc_title, start_page=start_page)
+            raw_blocks = _group_pages_by_toc(page_texts, all_toc_entries, doc_title, start_page=start_page)
+            blocks = _split_blocks_by_subsections(raw_blocks)
             toc_entries = [t for t in all_toc_entries if start_page <= t.page <= end_page]
         else:
             inferred_toc, blocks = _infer_sections_from_pages(doc, page_texts, doc_title)
@@ -183,6 +205,7 @@ def _group_pages_by_toc(
                 page_start=page_num,
                 page_end=page_num,
                 texts=[text] if text else [],
+                page_texts=[(page_num, text)] if text else [],
             )
         else:
             if current_block is None:
@@ -193,14 +216,74 @@ def _group_pages_by_toc(
                     page_start=page_num,
                     page_end=page_num,
                     texts=[],
+                    page_texts=[],
                 )
             current_block.page_end = page_num
             if text:
                 current_block.texts.append(text)
+                if current_block.page_texts is not None:
+                    current_block.page_texts.append((page_num, text))
 
     if current_block is not None and current_block.texts:
         blocks.append(current_block)
     return blocks
+
+
+def _split_blocks_by_subsections(blocks: list[_SectionBlock]) -> list[_SectionBlock]:
+    """Refine chapter-level TOC blocks using numbered subheadings detected in page text."""
+    refined: list[_SectionBlock] = []
+    for block in blocks:
+        page_items = block.page_texts
+        if not page_items:
+            refined.append(block)
+            continue
+
+        base_path = list(block.heading_path)
+        parent_heading = base_path[-1] if base_path else None
+        sub_stack: list[tuple[int, str]] = []
+        active_path = list(base_path)
+        seg_lines: list[str] = []
+        seg_page_start: int | None = None
+        seg_page_end: int | None = None
+
+        def flush_segment() -> None:
+            nonlocal seg_lines, seg_page_start, seg_page_end
+            body = "\n".join(seg_lines).strip()
+            if body and seg_page_start is not None and seg_page_end is not None:
+                refined.append(
+                    _SectionBlock(
+                        section_ref=" > ".join(active_path),
+                        heading_path=list(active_path),
+                        page_start=seg_page_start,
+                        page_end=seg_page_end,
+                        texts=[body],
+                    )
+                )
+            seg_lines = []
+            seg_page_start = None
+            seg_page_end = None
+
+        for page_num, text in page_items:
+            for line in text.split("\n"):
+                sub = _is_numbered_subsection_line(line, parent_heading)
+                if sub is not None:
+                    heading_title, dot_depth = sub
+                    flush_segment()
+                    while sub_stack and sub_stack[-1][0] >= dot_depth:
+                        sub_stack.pop()
+                    sub_stack.append((dot_depth, heading_title))
+                    active_path = [*base_path, *(item[1] for item in sub_stack)]
+                    seg_page_start = page_num
+                    seg_page_end = page_num
+                    seg_lines.append(heading_title)
+                else:
+                    if seg_page_start is None:
+                        seg_page_start = page_num
+                    seg_page_end = page_num
+                    seg_lines.append(line)
+
+        flush_segment()
+    return refined
 
 
 def _infer_sections_from_pages(

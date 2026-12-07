@@ -106,7 +106,8 @@ export class TutorStore {
 				page_end INTEGER NOT NULL,
 				content TEXT NOT NULL,
 				char_count INTEGER NOT NULL,
-				token_estimate INTEGER NOT NULL
+				token_estimate INTEGER NOT NULL,
+				llm_processed INTEGER NOT NULL DEFAULT 0
 			);
 			CREATE INDEX IF NOT EXISTS idx_chunks_doc_idx ON chunks(document_id, chunk_index);
 
@@ -184,6 +185,11 @@ export class TutorStore {
 			CREATE INDEX IF NOT EXISTS idx_attempts_topic_time ON attempts(topic_id, timestamp);
 		`);
 
+		const chunkCols = this.db.prepare("PRAGMA table_info(chunks)").all() as SqlRow[];
+		if (!chunkCols.some((c) => asString(c.name) === "llm_processed")) {
+			this.db.exec("ALTER TABLE chunks ADD COLUMN llm_processed INTEGER NOT NULL DEFAULT 0;");
+		}
+
 		const attemptCols = this.db.prepare("PRAGMA table_info(attempts)").all() as SqlRow[];
 		if (!attemptCols.some((c) => asString(c.name) === "missing_concepts_json")) {
 			this.db.exec("ALTER TABLE attempts ADD COLUMN missing_concepts_json TEXT NOT NULL DEFAULT '[]';");
@@ -257,7 +263,8 @@ export class TutorStore {
 					page_end = excluded.page_end,
 					content = excluded.content,
 					char_count = excluded.char_count,
-					token_estimate = excluded.token_estimate`,
+					token_estimate = excluded.token_estimate,
+					llm_processed = CASE WHEN chunks.content = excluded.content THEN chunks.llm_processed ELSE 0 END`,
 			);
 
 			for (const chunk of bundle.chunks) {
@@ -317,6 +324,17 @@ export class TutorStore {
 			| SqlRow
 			| undefined;
 		return row ? this.mapChunk(row) : null;
+	}
+
+	markChunkLlmProcessed(chunkId: string): void {
+		this.db.prepare("UPDATE chunks SET llm_processed = 1 WHERE id = ?").run(chunkId);
+	}
+
+	getProcessedChunkIds(documentId: string): Set<string> {
+		const rows = this.db
+			.prepare("SELECT id FROM chunks WHERE document_id = ? AND llm_processed = 1")
+			.all(documentId) as SqlRow[];
+		return new Set(rows.map((r) => asString(r.id)));
 	}
 
 	getChunksForTopic(topicId: string): Chunk[] {

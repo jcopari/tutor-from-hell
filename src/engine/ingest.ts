@@ -90,6 +90,7 @@ export interface IngestReport {
 	title: string;
 	chunks_count: number;
 	chunks_skipped_front_matter: number;
+	chunks_skipped_resumed: number;
 	skeleton_topics: number;
 	topics_created: number;
 	topics_merged: number;
@@ -118,10 +119,21 @@ interface LlmChunkExtractionPayload {
 	relations?: LlmExtractedRelation[];
 }
 
+export interface IngestProgressEvent {
+	index: number;
+	total: number;
+	chunk_id: string;
+	section_ref: string;
+	page_start: number;
+	page_end: number;
+}
+
 export interface BuildGraphOptions {
 	useLlm?: boolean;
 	maxChunksForLlm?: number;
 	skipFrontMatter?: boolean;
+	resume?: boolean;
+	onProgress?: (event: IngestProgressEvent) => void;
 }
 
 /**
@@ -192,6 +204,7 @@ export async function ingestBundleIntoStore(
 	let topicsCreated = 0;
 	let topicsMerged = 0;
 	let chunksSkippedFrontMatter = 0;
+	let chunksSkippedResumed = 0;
 
 	if (options.useLlm !== false && llm) {
 		const digestMap = new Map<string, ExtractionDigestItem>();
@@ -203,7 +216,7 @@ export async function ingestBundleIntoStore(
 			});
 		}
 
-		const candidates = options.skipFrontMatter
+		const nonFrontMatter = options.skipFrontMatter
 			? chunks.filter((c) => {
 					if (isFrontMatterSection(c.section_ref)) {
 						chunksSkippedFrontMatter++;
@@ -213,12 +226,32 @@ export async function ingestBundleIntoStore(
 				})
 			: chunks;
 
+		const processedIds = options.resume ? store.getProcessedChunkIds(doc.id) : new Set<string>();
+		const candidates = options.resume
+			? nonFrontMatter.filter((c) => {
+					if (processedIds.has(c.id)) {
+						chunksSkippedResumed++;
+						return false;
+					}
+					return true;
+				})
+			: nonFrontMatter;
+
 		const chunkSlice =
 			options.maxChunksForLlm && options.maxChunksForLlm > 0
 				? candidates.slice(0, options.maxChunksForLlm)
 				: candidates;
 
-		for (const chunk of chunkSlice) {
+		for (let i = 0; i < chunkSlice.length; i++) {
+			const chunk = chunkSlice[i]!;
+			options.onProgress?.({
+				index: i + 1,
+				total: chunkSlice.length,
+				chunk_id: chunk.id,
+				section_ref: chunk.section_ref,
+				page_start: chunk.page_start,
+				page_end: chunk.page_end,
+			});
 			const extracted = await llm.chatJson<LlmChunkExtractionPayload>(
 				buildChunkExtractionMessages({
 					documentTitle: doc.title,
@@ -356,6 +389,7 @@ export async function ingestBundleIntoStore(
 					}
 				}
 			}
+			store.markChunkLlmProcessed(chunk.id);
 		}
 	}
 
@@ -364,6 +398,7 @@ export async function ingestBundleIntoStore(
 		title: doc.title,
 		chunks_count: chunks.length,
 		chunks_skipped_front_matter: chunksSkippedFrontMatter,
+		chunks_skipped_resumed: chunksSkippedResumed,
 		skeleton_topics: skeletonCount,
 		topics_created: topicsCreated,
 		topics_merged: topicsMerged,

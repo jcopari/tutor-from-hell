@@ -43,7 +43,7 @@ Usage:
   tfh init
   tfh health [--provider ollama|openai-compat] [--model <name>]
   tfh serve [--port <n>] [--host <addr>]
-  tfh ingest <file> --domain <area> [--title <title>] [--pages <a-b>] [--skip-front-matter] [--no-llm] [--max-chars <n>] [--max-chunks <n>] [--model <name>] [--no-think] [--json]
+  tfh ingest <file> --domain <area> [--title <title>] [--pages <a-b>] [--skip-front-matter] [--resume] [--no-llm] [--max-chars <n>] [--max-chunks <n>] [--model <name>] [--no-think] [--json]
   tfh graph show [--doc <id>] [--cross-book] [--json]
   tfh graph link <docA> <docB> [--no-llm] [--model <name>] [--no-think] [--json]
   tfh graph add-link <source-topic> <target-topic> --type <relation_type> [--rationale <text>] [--status approved|suggested] [--confidence <0..1>] [--json]
@@ -188,6 +188,7 @@ async function main(): Promise<void> {
 					title: { type: "string" },
 					pages: { type: "string" },
 					"skip-front-matter": { type: "boolean" },
+					resume: { type: "boolean" },
 					"no-llm": { type: "boolean" },
 					"max-chars": { type: "string" },
 					"max-chunks": { type: "string" },
@@ -222,13 +223,21 @@ async function main(): Promise<void> {
 				useLlm,
 				maxChunksForLlm,
 				skipFrontMatter: Boolean(values["skip-front-matter"]),
+				resume: Boolean(values.resume),
+				onProgress: (ev) => {
+					process.stderr.write(
+						`[${ev.index}/${ev.total}] ${ev.section_ref} (pp. ${ev.page_start}-${ev.page_end})\n`,
+					);
+				},
 			});
 			if (values.json) {
 				console.log(JSON.stringify(report, null, 2));
 			} else {
 				console.log(`Ingested '${report.title}' (${report.document_id})`);
+				const resumedNote =
+					report.chunks_skipped_resumed > 0 ? `, resumed: ${report.chunks_skipped_resumed}` : "";
 				console.log(
-					`  Chunks: ${report.chunks_count} (skipped front-matter: ${report.chunks_skipped_front_matter}) | Skeleton topics: ${report.skeleton_topics} | LLM topics: +${report.topics_created} (merged ${report.topics_merged})`,
+					`  Chunks: ${report.chunks_count} (skipped front-matter: ${report.chunks_skipped_front_matter}${resumedNote}) | Skeleton topics: ${report.skeleton_topics} | LLM topics: +${report.topics_created} (merged ${report.topics_merged})`,
 				);
 				console.log(
 					`  Relations created: ${report.relations_created} | Cycles rejected: ${report.cycles_rejected}`,
@@ -276,13 +285,27 @@ async function main(): Promise<void> {
 					}
 					console.log(`\nTopics (${topics.length}):`);
 					for (const t of topics) {
-						console.log(`  - ${t.id} | ${t.title} [${t.status}]`);
+						const linkedChunks = store.getChunksForTopic(t.id);
+						let evidenceTag = "";
+						if (linkedChunks.length > 0) {
+							const minPage = Math.min(...linkedChunks.map((c) => c.page_start));
+							const maxPage = Math.max(...linkedChunks.map((c) => c.page_end));
+							const sec = t.section_ref || linkedChunks[0]!.section_ref;
+							evidenceTag = ` — ${sec} (pp. ${minPage}-${maxPage})`;
+						} else if (t.section_ref) {
+							evidenceTag = ` — ${t.section_ref}`;
+						}
+						console.log(`  - ${t.id} | ${t.title} [${t.status}]${evidenceTag}`);
 					}
 					console.log(`\nRelations (${relations.length}):`);
 					const byId = new Map(allTopics.map((t) => [t.id, t.title]));
 					for (const r of relations) {
+						const evChunk = r.evidence_chunk_id ? store.getChunk(r.evidence_chunk_id) : null;
+						const evLabel = evChunk
+							? ` [evidence: pp. ${evChunk.page_start}-${evChunk.page_end}]`
+							: "";
 						console.log(
-							`  - ${r.id} (${r.status}): ${byId.get(r.source_topic_id) ?? r.source_topic_id} --[${r.relation_type}]--> ${byId.get(r.target_topic_id) ?? r.target_topic_id}`,
+							`  - ${r.id} (${r.status}): ${byId.get(r.source_topic_id) ?? r.source_topic_id} --[${r.relation_type}]--> ${byId.get(r.target_topic_id) ?? r.target_topic_id}${evLabel}`,
 						);
 					}
 				}

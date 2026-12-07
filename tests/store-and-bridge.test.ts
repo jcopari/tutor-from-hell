@@ -238,3 +238,109 @@ test("TutorStore idempotently migrates legacy attempts table missing missing_con
 		rmSync(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test("TutorStore migrates legacy chunks table for llm_processed and preserves flag across unchanged upserts", () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-chunk-migrate-"));
+	const dbPath = path.join(tmpDir, "legacy-chunks.db");
+	try {
+		const rawDb = new DatabaseSync(dbPath);
+		rawDb.exec(`
+			CREATE TABLE documents (
+				id TEXT PRIMARY KEY,
+				title TEXT NOT NULL,
+				file_path TEXT NOT NULL,
+				checksum TEXT NOT NULL,
+				domain_area TEXT NOT NULL,
+				total_pages INTEGER NOT NULL,
+				extracted_at TEXT NOT NULL,
+				warnings_json TEXT NOT NULL DEFAULT '[]'
+			);
+			CREATE TABLE chunks (
+				id TEXT PRIMARY KEY,
+				document_id TEXT NOT NULL,
+				chunk_index INTEGER NOT NULL,
+				section_ref TEXT NOT NULL,
+				heading_path_json TEXT NOT NULL DEFAULT '[]',
+				page_start INTEGER NOT NULL,
+				page_end INTEGER NOT NULL,
+				content TEXT NOT NULL,
+				char_count INTEGER NOT NULL,
+				token_estimate INTEGER NOT NULL
+			);
+			INSERT INTO documents VALUES ('doc_leg', 'OSTEP', '/tmp/a.pdf', 'abc', 'operating_systems', 1, '2026-12-01T00:00:00Z', '[]');
+			INSERT INTO chunks VALUES ('c_leg_0', 'doc_leg', 0, 'Sec 1', '["Sec 1"]', 1, 1, 'Same content', 12, 3);
+		`);
+		rawDb.close();
+
+		const store = new TutorStore(dbPath);
+		try {
+			assert.equal(store.getProcessedChunkIds("doc_leg").size, 0);
+			store.markChunkLlmProcessed("c_leg_0");
+			assert.equal(store.getProcessedChunkIds("doc_leg").has("c_leg_0"), true);
+
+			// Re-upserting identical content preserves llm_processed = 1
+			store.upsertDocumentBundle({
+				schema_version: 1,
+				document: {
+					id: "doc_leg",
+					title: "OSTEP",
+					file_path: "/tmp/a.pdf",
+					checksum: "abc",
+					domain_area: "operating_systems",
+					total_pages: 1,
+					extracted_at: "2026-12-07T00:00:00Z",
+					warnings: [],
+				},
+				toc: [],
+				chunks: [
+					{
+						id: "c_leg_0",
+						chunk_index: 0,
+						section_ref: "Sec 1",
+						heading_path: ["Sec 1"],
+						page_start: 1,
+						page_end: 1,
+						content: "Same content",
+						char_count: 12,
+						token_estimate: 3,
+					},
+				],
+			});
+			assert.equal(store.getProcessedChunkIds("doc_leg").has("c_leg_0"), true);
+
+			// Changing chunk content resets llm_processed = 0
+			store.upsertDocumentBundle({
+				schema_version: 1,
+				document: {
+					id: "doc_leg",
+					title: "OSTEP",
+					file_path: "/tmp/a.pdf",
+					checksum: "abc",
+					domain_area: "operating_systems",
+					total_pages: 1,
+					extracted_at: "2026-12-07T00:00:00Z",
+					warnings: [],
+				},
+				toc: [],
+				chunks: [
+					{
+						id: "c_leg_0",
+						chunk_index: 0,
+						section_ref: "Sec 1",
+						heading_path: ["Sec 1"],
+						page_start: 1,
+						page_end: 1,
+						content: "Updated content!",
+						char_count: 16,
+						token_estimate: 4,
+					},
+				],
+			});
+			assert.equal(store.getProcessedChunkIds("doc_leg").has("c_leg_0"), false);
+		} finally {
+			store.close();
+		}
+	} finally {
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});

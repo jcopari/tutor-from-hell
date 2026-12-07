@@ -114,6 +114,16 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		const graphTextRes = await runCli(["graph", "show"], dbPath);
 		assert.equal(graphTextRes.code, 0);
 		assert.match(graphTextRes.stdout, /Limited Direct Execution/);
+		assert.match(graphTextRes.stdout, /pp\.\s*3-6/);
+		assert.match(graphTextRes.stdout, /\[evidence: pp\. 3-6\]/);
+
+		const resumeIngestRes = await runCli(
+			["ingest", mdPath, "--domain", "operating_systems", "--no-llm", "--resume", "--json"],
+			dbPath,
+		);
+		assert.equal(resumeIngestRes.code, 0, resumeIngestRes.stderr);
+		const resumeJson = JSON.parse(resumeIngestRes.stdout) as { chunks_skipped_resumed: number };
+		assert.equal(resumeJson.chunks_skipped_resumed, 0);
 
 		// Seed two suggested links and exercise review-links / approve-link / reject-link
 		const ldeTopic = graphData.topics.find((t) => t.title === "Limited Direct Execution")!;

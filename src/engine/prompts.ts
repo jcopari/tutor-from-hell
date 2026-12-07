@@ -70,7 +70,11 @@ export function buildCrossBookLinkMessages(params: {
 				"You connect concepts across two technical books into a unified study graph.\n" +
 				"Propose high-signal cross-book edges between Book A topics and Book B topics (ideally 3 to 15 pairs).\n" +
 				"Every link MUST use exact IDs (e.g. 'top_...') connecting one topic from Book A with one topic from Book B (never two topics from the same book).\n" +
-				"Valid relation_type: related_to, contrasts_with, deepens, prerequisite_of.\n" +
+				"Choose the most specific relation_type and avoid defaulting every link to `related_to`:\n" +
+				"- `deepens`: source or target provides lower-level hardware, implementation, or mathematical detail on top of the other's conceptual model (e.g., CSAPP multi-level page tables / Core i7 MMU deepens OSTEP paging).\n" +
+				"- `prerequisite_of`: source must be understood before mastering target.\n" +
+				"- `contrasts_with`: books present alternative designs, hardware vs software trade-offs, or conflicting policies (e.g., hardware-managed vs software-managed TLB miss).\n" +
+				"- `related_to`: ONLY for parallel coverage at roughly the same level without a stronger directional or contrastive link.\n" +
 				"Return ONE JSON object with a 'links' array ONLY (do NOT return a single topic object):\n" +
 				'{\n  "links": [\n    { "source_topic_id": "top_from_a", "target_topic_id": "top_from_b", "relation_type": "deepens", "confidence": 0.9, "rationale": "short reason" }\n  ]\n}',
 		},
