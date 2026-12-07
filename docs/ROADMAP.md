@@ -19,7 +19,7 @@
 2. `feat(web): build zero-framework hexagonal radar, interactive graph, and diagnostics UI`
 3. `feat(cli): add tfh serve command and update docs for local visualizer`
 
-## Slice 4 — Multi-Book Graph (OSTEP <-> CSAPP) & Ollama Ergonomics
-- Optional `--no-think` / reasoning control for faster batch ingestion on local reasoning models (e.g., `qwen3`).
-- End-to-end multi-book ingestion and cross-book link curation (`OSTEP <-> CSAPP`).
-- Multi-line answer editor / delimiter support in `tfh study`.
+## Slice 4 — Multi-Book Graph (OSTEP <-> CSAPP) & Ollama Ergonomics (Done)
+1. `feat(llm,cli): add --no-think reasoning control for Ollama batch ingestion`
+2. `feat(graph,cli,mcp): add multi-book cross-link curation and OSTEP-CSAPP workflow`
+3. `feat(cli): add multi-line answer input and $EDITOR support in tfh study`

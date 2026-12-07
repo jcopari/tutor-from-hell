@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -55,6 +56,8 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		assert.match(helpRes.stdout, /Usage:/);
 		assert.match(helpRes.stdout, /tfh serve/);
 		assert.match(helpRes.stdout, /--no-think/);
+		assert.match(helpRes.stdout, /--editor/);
+		assert.match(helpRes.stdout, /--delimiter/);
 
 		const initRes = await runCli(["init"], dbPath);
 		assert.equal(initRes.code, 0);
@@ -392,6 +395,118 @@ test("CLI multi-book curation: OSTEP <-> CSAPP ingest, graph link --no-llm, add-
 			assert.notEqual(docByTopic.get(r.source_topic_id), docByTopic.get(r.target_topic_id));
 		}
 	} finally {
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("CLI study: supports multi-line delimiter answers and --editor mode against mock LLM", async () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-study-cli-"));
+	const dbPath = path.join(tmpDir, "study.db");
+	const editorScript = path.join(tmpDir, "mock-editor.mjs");
+
+	writeFileSync(
+		editorScript,
+		`import { readFileSync, writeFileSync } from "node:fs";
+const p = process.argv[2];
+const head = readFileSync(p, "utf-8");
+writeFileSync(p, head + "\\nEditor line 1\\n\\nEditor line 2\\n", "utf-8");
+`,
+		"utf-8",
+	);
+
+	const store = new TutorStore(dbPath);
+	const topic = store.upsertTopic({
+		id: "top_study_lde",
+		title: "Limited Direct Execution",
+		summary: "User/kernel mode transitions via trap table.",
+	});
+	store.addTopicDomain(topic.id, "operating_systems", 1.0);
+	store.close();
+
+	const server = http.createServer(async (req, res) => {
+		const chunks: Buffer[] = [];
+		for await (const c of req) {
+			chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+		}
+		const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as {
+			messages?: Array<{ role: string; content: string }>;
+		};
+		const joined = (body.messages ?? []).map((m) => m.content).join("\n");
+		const content = joined.includes("Learner's Answer:")
+			? JSON.stringify({
+					ai_outcome: "success",
+					ai_score: 0.9,
+					missing_concepts: [],
+					feedback: "Clear explanation.",
+					reference_answer: "Boot-time kernel initialization.",
+				})
+			: JSON.stringify({
+					prompt: "Explain LDE trap table.",
+					expected_points: ["kernel boot init"],
+				});
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+	});
+
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+	const addr = server.address() as { port: number };
+	const apiBase = `http://127.0.0.1:${addr.port}/v1`;
+
+	const runStudyWithInput = (args: string[], stdinText: string, extraEnv: Record<string, string> = {}) =>
+		new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+			const child = spawn(process.execPath, [CLI_PATH, ...args], {
+				env: {
+					...process.env,
+					TFH_DB_PATH: dbPath,
+					TFH_API_BASE: apiBase,
+					...extraEnv,
+				},
+				stdio: ["pipe", "pipe", "pipe"],
+			});
+			let out = "";
+			let err = "";
+			child.stdout.on("data", (d) => {
+				out += String(d);
+			});
+			child.stderr.on("data", (d) => {
+				err += String(d);
+			});
+			child.once("exit", (code) => resolve({ code, stdout: out, stderr: err }));
+			child.stdin.write(stdinText);
+			child.stdin.end();
+		});
+
+	try {
+		const res1 = await runStudyWithInput(
+			["study", topic.id, "--provider", "openai-compat", "--model", "mock-m"],
+			"Paragraph one explaining LDE.\n\nParagraph two about trap table.\n.\n3\nGreat session\n",
+		);
+		assert.equal(res1.code, 0, res1.stderr);
+		assert.match(res1.stdout, /AI Outcome: SUCCESS/);
+		assert.match(res1.stdout, /Next FSRS review:/);
+
+		const res2 = await runStudyWithInput(
+			["study", topic.id, "--editor", "--provider", "openai-compat", "--model", "mock-m"],
+			"4\nEditor note\n",
+			{ EDITOR: `"${process.execPath}" "${editorScript}"` },
+		);
+		assert.equal(res2.code, 0, res2.stderr);
+		assert.match(res2.stdout, /AI Outcome: SUCCESS/);
+
+		const checkStore = new TutorStore(dbPath);
+		try {
+			const attempts = checkStore.listAttempts({ topicId: topic.id });
+			assert.equal(attempts.length, 2);
+			assert.equal(
+				attempts[0]!.user_response,
+				"Paragraph one explaining LDE.\n\nParagraph two about trap table.",
+			);
+			assert.equal(attempts[1]!.user_response, "Editor line 1\n\nEditor line 2");
+		} finally {
+			checkStore.close();
+		}
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
 		rmSync(tmpDir, { recursive: true, force: true });
 	}
 });

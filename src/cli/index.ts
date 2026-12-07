@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { parseArgs } from "node:util";
 import { exportForLearnHarness, importLearnHarnessGraph } from "../bridge/learnharness.ts";
+import { createLineReader, openExternalEditor, readMultilineAnswer } from "./input.ts";
 import {
 	createSchedule,
 	DEFAULT_STUDY_MODES,
@@ -45,7 +45,7 @@ Usage:
   tfh goals list [--json]
   tfh goals set <domain> <target_0_to_1> [weight] [label]
   tfh roadmap [--domain <area>] [--due] [--limit <n>] [--json]
-  tfh study [<topic-id>] [--mode active_recall|self_explanation|interleaving|practical_transfer] [--model <name>] [--no-think]
+  tfh study [<topic-id>] [--mode active_recall|self_explanation|interleaving|practical_transfer] [--editor] [--delimiter <token>] [--model <name>] [--no-think]
   tfh stats [--topic <id>] [--json]
   tfh export-learnharness --out <dir> [--doc <id>] [--json]
   tfh import-learnharness <lh-data-dir> --domain <area> [--json]
@@ -541,6 +541,8 @@ async function main(): Promise<void> {
 					provider: { type: "string" },
 					model: { type: "string" },
 					"no-think": { type: "boolean" },
+					editor: { type: "boolean" },
+					delimiter: { type: "string" },
 				},
 			});
 			const modeRaw = values.mode || "active_recall";
@@ -574,10 +576,19 @@ async function main(): Promise<void> {
 			}
 			console.log(`\n${challenge.prompt}\n`);
 
-			const rl = createInterface({ input: stdin, output: stdout });
+			const headerLines = [
+				`Topic: ${challenge.topic.title} [${challenge.mode_id}]`,
+				...challenge.prompt.split(/\r?\n/),
+			];
+			const reader = createLineReader(stdin, stdout);
 			try {
 				const startedAt = Date.now();
-				const userResponse = await rl.question("Your answer (single line or summary): ");
+				const userResponse = values.editor
+					? openExternalEditor({ headerLines })
+					: await readMultilineAnswer(reader, {
+							delimiter: values.delimiter,
+							onEdit: () => openExternalEditor({ headerLines }),
+						});
 				const durationMs = Date.now() - startedAt;
 
 				console.log("\nEvaluating with AI rubric...");
@@ -597,15 +608,17 @@ async function main(): Promise<void> {
 				const nowMs = Date.now();
 				const currentSched = store.getAllSchedules().get(challenge.topic.id) ?? createSchedule(nowMs);
 				const intervals = preview(currentSched, nowMs);
-				const ratingStr = await rl.question(
-					`\nSelf-rating [1=Again (${formatInterval(intervals[1], nowMs)}), 2=Hard (${formatInterval(intervals[2], nowMs)}), 3=Good (${formatInterval(intervals[3], nowMs)}), 4=Easy (${formatInterval(intervals[4], nowMs)})]: `,
-				);
+				const ratingStr =
+					(await reader.question(
+						`\nSelf-rating [1=Again (${formatInterval(intervals[1], nowMs)}), 2=Hard (${formatInterval(intervals[2], nowMs)}), 3=Good (${formatInterval(intervals[3], nowMs)}), 4=Easy (${formatInterval(intervals[4], nowMs)})]: `,
+					)) ?? "";
 				const parsedRating = Number(ratingStr.trim());
 				const selfRating: SelfRating =
 					parsedRating === 1 || parsedRating === 2 || parsedRating === 3 || parsedRating === 4
 						? parsedRating
 						: 2;
-				const notes = await rl.question("Optional note on gap/insight (Enter to skip): ");
+				const notes =
+					(await reader.question("Optional note on gap/insight (Enter to skip): ")) ?? "";
 
 				const { mastery } = commitStudyAttempt(store, {
 					topic_id: challenge.topic.id,
@@ -635,7 +648,7 @@ async function main(): Promise<void> {
 					);
 				}
 			} finally {
-				rl.close();
+				reader.close();
 			}
 			return;
 		}
