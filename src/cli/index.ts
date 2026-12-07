@@ -1,10 +1,15 @@
 #!/usr/bin/env node
-import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { parseArgs } from "node:util";
 import { exportForLearnHarness, importLearnHarnessGraph } from "../bridge/learnharness.ts";
+import { createLineReader, openExternalEditor, readMultilineAnswer } from "./input.ts";
 import {
+	createSchedule,
 	DEFAULT_STUDY_MODES,
+	formatInterval,
+	preview,
+	type RelationStatus,
+	type RelationType,
 	type SelfRating,
 	type StudyModeId,
 } from "../core/index.ts";
@@ -14,11 +19,14 @@ import {
 	generateStudyChallenge,
 	getDiagnosticsReport,
 	ingestBundleIntoStore,
+	listEnrichedRelations,
 	runPythonExtractor,
 	suggestCrossBookLinks,
+	suggestCrossBookLinksDeterministic,
 } from "../engine/index.ts";
 import { createProviderFromEnv } from "../llm/index.ts";
 import { defaultDbPath, TutorStore } from "../store/sqlite.ts";
+import { createWebServer } from "../web/index.ts";
 
 function printHelp(): void {
 	console.log(`tutor-from-hell (tfh) — Unix Study & Knowledge Graph Engine
@@ -26,16 +34,18 @@ function printHelp(): void {
 Usage:
   tfh init
   tfh health [--provider ollama|openai-compat] [--model <name>]
-  tfh ingest <file> --domain <area> [--title <title>] [--no-llm] [--max-chars <n>] [--max-chunks <n>] [--model <name>] [--json]
-  tfh graph show [--doc <id>] [--json]
-  tfh graph link <docA> <docB> [--model <name>] [--json]
-  tfh graph review-links [--json]
-  tfh graph approve-link <relation-id>
-  tfh graph reject-link <relation-id>
+  tfh serve [--port <n>] [--host <addr>]
+  tfh ingest <file> --domain <area> [--title <title>] [--pages <a-b>] [--skip-front-matter] [--no-llm] [--max-chars <n>] [--max-chunks <n>] [--model <name>] [--no-think] [--json]
+  tfh graph show [--doc <id>] [--cross-book] [--json]
+  tfh graph link <docA> <docB> [--no-llm] [--model <name>] [--no-think] [--json]
+  tfh graph add-link <source-topic> <target-topic> --type <relation_type> [--rationale <text>] [--status approved|suggested] [--confidence <0..1>] [--json]
+  tfh graph review-links [--doc <id>] [--cross-book] [--status suggested|approved|rejected|all] [--json]
+  tfh graph approve-link [<relation-id>...] [--all]
+  tfh graph reject-link [<relation-id>...] [--all]
   tfh goals list [--json]
   tfh goals set <domain> <target_0_to_1> [weight] [label]
-  tfh roadmap [--domain <area>] [--limit <n>] [--json]
-  tfh study [<topic-id>] [--mode active_recall|self_explanation|interleaving|practical_transfer] [--model <name>]
+  tfh roadmap [--domain <area>] [--due] [--limit <n>] [--json]
+  tfh study [<topic-id>] [--mode active_recall|self_explanation|interleaving|practical_transfer] [--editor] [--delimiter <token>] [--model <name>] [--no-think]
   tfh stats [--topic <id>] [--json]
   tfh export-learnharness --out <dir> [--doc <id>] [--json]
   tfh import-learnharness <lh-data-dir> --domain <area> [--json]
@@ -54,6 +64,14 @@ function renderBar(value: number, target: number, width: number = 20): string {
 	}
 	return `[${bar}]`;
 }
+
+const VALID_REL_TYPES = new Set<RelationType>([
+	"part_of",
+	"prerequisite_of",
+	"related_to",
+	"contrasts_with",
+	"deepens",
+]);
 
 function isValidMode(mode: string): mode is StudyModeId {
 	return DEFAULT_STUDY_MODES.some((m) => m.id === mode);
@@ -116,6 +134,39 @@ async function main(): Promise<void> {
 		return;
 	}
 
+	if (cmd === "serve") {
+		const { values } = parseArgs({
+			args: rest,
+			options: {
+				port: { type: "string" },
+				host: { type: "string" },
+			},
+		});
+		const port = values.port !== undefined ? Number(values.port) : 4173;
+		if (!Number.isInteger(port) || port < 0 || port > 65535) {
+			throw new Error(`Invalid port '${values.port}'. Expected integer 0..65535.`);
+		}
+		const host = values.host || "127.0.0.1";
+		const serveStore = new TutorStore(defaultDbPath());
+		const web = createWebServer(serveStore);
+		const info = await web.start(port, host);
+		console.log(`tutor-from-hell visualizer running at ${info.url} (db=${defaultDbPath()})`);
+		await new Promise<void>((resolve) => {
+			let closing = false;
+			const shutdown = () => {
+				if (closing) return;
+				closing = true;
+				web.stop().finally(() => {
+					serveStore.close();
+					resolve();
+				});
+			};
+			process.once("SIGINT", shutdown);
+			process.once("SIGTERM", shutdown);
+		});
+		return;
+	}
+
 	const store = new TutorStore(defaultDbPath());
 	try {
 		if (cmd === "ingest") {
@@ -125,11 +176,14 @@ async function main(): Promise<void> {
 				options: {
 					domain: { type: "string" },
 					title: { type: "string" },
+					pages: { type: "string" },
+					"skip-front-matter": { type: "boolean" },
 					"no-llm": { type: "boolean" },
 					"max-chars": { type: "string" },
 					"max-chunks": { type: "string" },
 					provider: { type: "string" },
 					model: { type: "string" },
+					"no-think": { type: "boolean" },
 					json: { type: "boolean" },
 				},
 			});
@@ -142,23 +196,29 @@ async function main(): Promise<void> {
 			const bundle = await runPythonExtractor(filePath, {
 				domainArea: values.domain,
 				title: values.title,
+				pages: values.pages,
 				maxChars,
 			});
 			const useLlm = !values["no-llm"];
 			const llm = useLlm
-				? createProviderFromEnv({ provider: values.provider, model: values.model })
+				? createProviderFromEnv({
+						provider: values.provider,
+						model: values.model,
+						think: values["no-think"] ? false : undefined,
+					})
 				: undefined;
 
 			const report = await ingestBundleIntoStore(store, bundle, llm, {
 				useLlm,
 				maxChunksForLlm,
+				skipFrontMatter: Boolean(values["skip-front-matter"]),
 			});
 			if (values.json) {
 				console.log(JSON.stringify(report, null, 2));
 			} else {
 				console.log(`Ingested '${report.title}' (${report.document_id})`);
 				console.log(
-					`  Chunks: ${report.chunks_count} | Skeleton topics: ${report.skeleton_topics} | LLM topics: +${report.topics_created} (merged ${report.topics_merged})`,
+					`  Chunks: ${report.chunks_count} (skipped front-matter: ${report.chunks_skipped_front_matter}) | Skeleton topics: ${report.skeleton_topics} | LLM topics: +${report.topics_created} (merged ${report.topics_merged})`,
 				);
 				console.log(
 					`  Relations created: ${report.relations_created} | Cycles rejected: ${report.cycles_rejected}`,
@@ -178,15 +238,25 @@ async function main(): Promise<void> {
 					args: subRest,
 					options: {
 						doc: { type: "string" },
+						"cross-book": { type: "boolean" },
 						json: { type: "boolean" },
 					},
 				});
 				const docs = store.listDocuments();
 				const topics = store.listTopics(values.doc ? { documentId: values.doc } : undefined);
 				const topicIds = new Set(topics.map((t) => t.id));
-				const relations = store
+				const allTopics = store.listTopics();
+				const docByTopicId = new Map(allTopics.map((t) => [t.id, t.document_id]));
+				let relations = store
 					.listRelations()
 					.filter((r) => topicIds.has(r.source_topic_id) || topicIds.has(r.target_topic_id));
+				if (values["cross-book"]) {
+					relations = relations.filter((r) => {
+						const srcDoc = docByTopicId.get(r.source_topic_id);
+						const tgtDoc = docByTopicId.get(r.target_topic_id);
+						return Boolean(srcDoc && tgtDoc && srcDoc !== tgtDoc);
+					});
+				}
 				if (values.json) {
 					console.log(JSON.stringify({ documents: docs, topics, relations }, null, 2));
 				} else {
@@ -199,7 +269,7 @@ async function main(): Promise<void> {
 						console.log(`  - ${t.id} | ${t.title} [${t.status}]`);
 					}
 					console.log(`\nRelations (${relations.length}):`);
-					const byId = new Map(store.listTopics().map((t) => [t.id, t.title]));
+					const byId = new Map(allTopics.map((t) => [t.id, t.title]));
 					for (const r of relations) {
 						console.log(
 							`  - ${r.id} (${r.status}): ${byId.get(r.source_topic_id) ?? r.source_topic_id} --[${r.relation_type}]--> ${byId.get(r.target_topic_id) ?? r.target_topic_id}`,
@@ -215,33 +285,116 @@ async function main(): Promise<void> {
 					options: {
 						provider: { type: "string" },
 						model: { type: "string" },
+						"no-think": { type: "boolean" },
+						"no-llm": { type: "boolean" },
 						json: { type: "boolean" },
 					},
 				});
 				if (positionals.length < 2) {
 					throw new Error("Usage: tfh graph link <docA> <docB>");
 				}
-				const llm = createProviderFromEnv({ provider: values.provider, model: values.model });
+				if (values["no-llm"]) {
+					const result = suggestCrossBookLinksDeterministic(store, positionals[0]!, positionals[1]!);
+					console.log(
+						values.json
+							? JSON.stringify(result, null, 2)
+							: `Suggested ${result.suggested_count} deterministic cross-book link(s). Run 'tfh graph review-links --cross-book'.`,
+					);
+					return;
+				}
+				const llm = createProviderFromEnv({
+					provider: values.provider,
+					model: values.model,
+					think: values["no-think"] ? false : undefined,
+				});
 				const result = await suggestCrossBookLinks(store, llm, positionals[0]!, positionals[1]!);
 				console.log(
 					values.json
 						? JSON.stringify(result, null, 2)
-						: `Suggested ${result.suggested_count} cross-book link(s) (skipped ${result.skipped_cycles} cycles). Run 'tfh graph review-links'.`,
+						: `Suggested ${result.suggested_count} cross-book link(s) (skipped ${result.skipped_cycles} cycles, ${result.skipped_intrabook} intra-book). Run 'tfh graph review-links'.`,
+				);
+				return;
+			}
+			if (sub === "add-link") {
+				const { values, positionals } = parseArgs({
+					args: subRest,
+					allowPositionals: true,
+					options: {
+						type: { type: "string" },
+						rationale: { type: "string" },
+						status: { type: "string" },
+						confidence: { type: "string" },
+						json: { type: "boolean" },
+					},
+				});
+				const [srcId, tgtId] = positionals;
+				if (!srcId || !tgtId || !values.type) {
+					throw new Error(
+						"Usage: tfh graph add-link <source-topic> <target-topic> --type <relation_type> [--rationale <text>]",
+					);
+				}
+				const srcTopic = store.getTopic(srcId);
+				const tgtTopic = store.getTopic(tgtId);
+				if (!srcTopic || !tgtTopic) {
+					throw new Error(`Topic not found: ${!srcTopic ? srcId : tgtId}`);
+				}
+				const relType = values.type.trim().toLowerCase() as RelationType;
+				if (!VALID_REL_TYPES.has(relType)) {
+					throw new Error(
+						`Invalid relation type '${values.type}'. Choose: ${[...VALID_REL_TYPES].join(", ")}`,
+					);
+				}
+				const statusRaw = (values.status || "approved").trim().toLowerCase() as RelationStatus;
+				if (statusRaw !== "approved" && statusRaw !== "suggested") {
+					throw new Error(`Invalid status '${values.status}'. Choose: approved, suggested`);
+				}
+				const confidence = values.confidence !== undefined ? Number(values.confidence) : 1.0;
+				const created = store.addRelation({
+					source_topic_id: srcId,
+					target_topic_id: tgtId,
+					relation_type: relType,
+					status: statusRaw,
+					confidence: Number.isFinite(confidence) ? Math.max(0, Math.min(1, confidence)) : 1.0,
+					rationale: values.rationale ?? null,
+				});
+				console.log(
+					values.json
+						? JSON.stringify(created, null, 2)
+						: `Added ${created.id} (${created.status}): ${srcTopic.title} --[${created.relation_type}]--> ${tgtTopic.title}`,
 				);
 				return;
 			}
 			if (sub === "review-links") {
-				const { values } = parseArgs({ args: subRest, options: { json: { type: "boolean" } } });
-				const pending = store.listRelations({ status: "suggested" });
+				const { values } = parseArgs({
+					args: subRest,
+					options: {
+						doc: { type: "string" },
+						"cross-book": { type: "boolean" },
+						status: { type: "string" },
+						json: { type: "boolean" },
+					},
+				});
+				const statusOpt = (values.status || "suggested") as RelationStatus | "all";
+				const enriched = listEnrichedRelations(store, {
+					status: statusOpt,
+					docId: values.doc,
+					crossBookOnly: Boolean(values["cross-book"]),
+				});
+
 				if (values.json) {
-					console.log(JSON.stringify(pending, null, 2));
-				} else if (pending.length === 0) {
+					console.log(JSON.stringify(enriched, null, 2));
+				} else if (enriched.length === 0) {
 					console.log("No pending suggested links.");
 				} else {
-					const byId = new Map(store.listTopics().map((t) => [t.id, t.title]));
-					for (const r of pending) {
+					for (const r of enriched) {
+						const srcLabel = r.source_document_title
+							? `[${r.source_document_title}] ${r.source_title}`
+							: r.source_title;
+						const tgtLabel = r.target_document_title
+							? `[${r.target_document_title}] ${r.target_title}`
+							: r.target_title;
 						console.log(
-							`${r.id}: ${byId.get(r.source_topic_id) ?? r.source_topic_id} --[${r.relation_type}]--> ${byId.get(r.target_topic_id) ?? r.target_topic_id} (conf=${r.confidence})`,
+							`${r.id}: ${srcLabel} --[${r.relation_type}]--> ${tgtLabel} (conf=${r.confidence})`,
 						);
 						if (r.rationale) console.log(`  Rationale: ${r.rationale}`);
 					}
@@ -249,11 +402,43 @@ async function main(): Promise<void> {
 				return;
 			}
 			if (sub === "approve-link" || sub === "reject-link") {
-				const relId = subRest[0];
-				if (!relId) throw new Error(`Usage: tfh graph ${sub} <relation-id>`);
-				const status = sub === "approve-link" ? "approved" : "rejected";
-				const updated = store.updateRelationStatus(relId, status);
-				console.log(`Updated ${updated.id} -> ${updated.status}`);
+				const { values, positionals } = parseArgs({
+					args: subRest,
+					allowPositionals: true,
+					options: {
+						all: { type: "boolean" },
+					},
+				});
+				const status: RelationStatus = sub === "approve-link" ? "approved" : "rejected";
+				if (values.all) {
+					const pending = store.listRelations({ status: "suggested" });
+					let updatedCount = 0;
+					let skippedCycles = 0;
+					for (const rel of pending) {
+						try {
+							store.updateRelationStatus(rel.id, status);
+							updatedCount++;
+						} catch (err) {
+							if (err instanceof Error && err.message.includes("creates a cycle")) {
+								skippedCycles++;
+							} else {
+								throw err;
+							}
+						}
+					}
+					const verb = status === "approved" ? "Approved" : "Rejected";
+					console.log(
+						`${verb} ${updatedCount} link(s)${skippedCycles > 0 ? ` (skipped ${skippedCycles} cycle(s))` : ""}.`,
+					);
+					return;
+				}
+				if (positionals.length === 0) {
+					throw new Error(`Usage: tfh graph ${sub} [<relation-id>...] [--all]`);
+				}
+				for (const relId of positionals) {
+					const updated = store.updateRelationStatus(relId, status);
+					console.log(`Updated ${updated.id} -> ${updated.status}`);
+				}
 				return;
 			}
 			throw new Error(`Unknown graph subcommand: ${sub ?? "(none)"}`);
@@ -298,29 +483,46 @@ async function main(): Promise<void> {
 				args: rest,
 				options: {
 					domain: { type: "string" },
+					due: { type: "boolean" },
 					limit: { type: "string" },
 					json: { type: "boolean" },
 				},
 			});
 			const report = getDiagnosticsReport(store, {
 				domainFilter: values.domain,
+				onlyDue: Boolean(values.due),
 				roadmapLimit: values.limit ? Number(values.limit) : 5,
 			});
 			if (values.json) {
 				console.log(
 					JSON.stringify(
-						{ recommendations: report.recommendations, bottlenecks: report.bottlenecks },
+						{
+							recommendations: report.recommendations,
+							bottlenecks: report.bottlenecks,
+							due_count: report.due_count,
+						},
 						null,
 						2,
 					),
 				);
 			} else if (report.recommendations.length === 0) {
-				console.log("No pending study recommendations. Ingest a document with `tfh ingest` first.");
+				console.log(
+					values.due
+						? "No FSRS reviews due right now."
+						: "No pending study recommendations. Ingest a document with `tfh ingest` first.",
+				);
 			} else {
-				console.log("Recommended study path (prerequisites + gaps):");
+				console.log(
+					values.due
+						? "Due FSRS reviews:"
+						: "Recommended study path (prerequisites + gaps + FSRS):",
+				);
 				for (const [idx, rec] of report.recommendations.entries()) {
+					const fsrsLabel = rec.fsrs
+						? ` | fsrs=${rec.fsrs.is_due ? "DUE" : rec.fsrs.due_at.slice(0, 10)}`
+						: "";
 					console.log(
-						`${idx + 1}. ${rec.topic.title} (${rec.topic.id}) — priority=${rec.priority_score} | mastery=${Math.round(rec.mastery.overall_score * 100)}% | ${rec.unlocked ? "UNLOCKED" : "BLOCKED"}`,
+						`${idx + 1}. ${rec.topic.title} (${rec.topic.id}) — priority=${rec.priority_score} | mastery=${Math.round(rec.mastery.overall_score * 100)}%${fsrsLabel} | ${rec.unlocked ? "UNLOCKED" : "BLOCKED"}`,
 					);
 					for (const reason of rec.reasons) {
 						console.log(`   - ${reason}`);
@@ -338,6 +540,9 @@ async function main(): Promise<void> {
 					mode: { type: "string" },
 					provider: { type: "string" },
 					model: { type: "string" },
+					"no-think": { type: "boolean" },
+					editor: { type: "boolean" },
+					delimiter: { type: "string" },
 				},
 			});
 			const modeRaw = values.mode || "active_recall";
@@ -357,7 +562,11 @@ async function main(): Promise<void> {
 				topicId = top.topic.id;
 			}
 
-			const llm = createProviderFromEnv({ provider: values.provider, model: values.model });
+			const llm = createProviderFromEnv({
+				provider: values.provider,
+				model: values.model,
+				think: values["no-think"] ? false : undefined,
+			});
 			const challenge = await generateStudyChallenge(store, llm, topicId, modeRaw);
 
 			console.log(`\n=== Study Session: ${challenge.topic.title} [${challenge.mode_id}] ===`);
@@ -367,10 +576,19 @@ async function main(): Promise<void> {
 			}
 			console.log(`\n${challenge.prompt}\n`);
 
-			const rl = createInterface({ input: stdin, output: stdout });
+			const headerLines = [
+				`Topic: ${challenge.topic.title} [${challenge.mode_id}]`,
+				...challenge.prompt.split(/\r?\n/),
+			];
+			const reader = createLineReader(stdin, stdout);
 			try {
 				const startedAt = Date.now();
-				const userResponse = await rl.question("Your answer (single line or summary): ");
+				const userResponse = values.editor
+					? openExternalEditor({ headerLines })
+					: await readMultilineAnswer(reader, {
+							delimiter: values.delimiter,
+							onEdit: () => openExternalEditor({ headerLines }),
+						});
 				const durationMs = Date.now() - startedAt;
 
 				console.log("\nEvaluating with AI rubric...");
@@ -387,15 +605,20 @@ async function main(): Promise<void> {
 					console.log(`Reference: ${evaluation.reference_answer}`);
 				}
 
-				const ratingStr = await rl.question(
-					"\nSelf-rating [1=Again, 2=Hard, 3=Good, 4=Easy]: ",
-				);
+				const nowMs = Date.now();
+				const currentSched = store.getAllSchedules().get(challenge.topic.id) ?? createSchedule(nowMs);
+				const intervals = preview(currentSched, nowMs);
+				const ratingStr =
+					(await reader.question(
+						`\nSelf-rating [1=Again (${formatInterval(intervals[1], nowMs)}), 2=Hard (${formatInterval(intervals[2], nowMs)}), 3=Good (${formatInterval(intervals[3], nowMs)}), 4=Easy (${formatInterval(intervals[4], nowMs)})]: `,
+					)) ?? "";
 				const parsedRating = Number(ratingStr.trim());
 				const selfRating: SelfRating =
 					parsedRating === 1 || parsedRating === 2 || parsedRating === 3 || parsedRating === 4
 						? parsedRating
 						: 2;
-				const notes = await rl.question("Optional note on gap/insight (Enter to skip): ");
+				const notes =
+					(await reader.question("Optional note on gap/insight (Enter to skip): ")) ?? "";
 
 				const { mastery } = commitStudyAttempt(store, {
 					topic_id: challenge.topic.id,
@@ -410,16 +633,22 @@ async function main(): Promise<void> {
 					notes: notes.trim() || null,
 				});
 
+				const updatedSched = store.getAllSchedules().get(challenge.topic.id);
 				console.log(
 					`\nSaved! Topic mastery: overall=${Math.round(mastery.overall_score * 100)}% (comp=${Math.round(mastery.comprehension_score * 100)}%, ret=${Math.round(mastery.retention_score * 100)}%, trans=${Math.round(mastery.transfer_score * 100)}%) [${mastery.derived_status}]`,
 				);
+				if (updatedSched) {
+					console.log(
+						`Next FSRS review: ${new Date(updatedSched.due).toISOString().slice(0, 10)} (${formatInterval(updatedSched)})`,
+					);
+				}
 				if (mastery.calibration_gap !== null && mastery.calibration_gap > 0.2) {
 					console.log(
 						`Calibration alert: self-rating was +${Math.round(mastery.calibration_gap * 100)}% higher than AI rubric.`,
 					);
 				}
 			} finally {
-				rl.close();
+				reader.close();
 			}
 			return;
 		}
@@ -460,6 +689,10 @@ async function main(): Promise<void> {
 					console.log(
 						`  ${r.label.padEnd(28)} ${renderBar(r.current_score, r.target_level)} ${String(Math.round(r.current_score * 100)).padStart(3)}% / ${Math.round(r.target_level * 100)}% (${r.practiced_count}/${r.topic_count} topics)`,
 					);
+				}
+				console.log(`\nDue reviews: ${diag.due_count}`);
+				for (const d of diag.due_reviews.slice(0, 5)) {
+					console.log(`  - ${d.title} (${d.topic_id}): overdue=${d.fsrs.overdue_days}d`);
 				}
 				console.log("\n=== Study Modes ===");
 				for (const m of diag.mode_stats) {

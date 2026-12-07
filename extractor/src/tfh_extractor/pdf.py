@@ -44,6 +44,7 @@ def extract_pdf(
     domain_area: str,
     title: str | None = None,
     max_chars: int = 6000,
+    page_range: tuple[int, int] | None = None,
 ) -> ExtractedDocumentBundle:
     """Extract TOC, page-anchored sections, and bounded chunks from a PDF."""
     resolved = file_path.resolve()
@@ -56,19 +57,28 @@ def extract_pdf(
         if total_pages == 0:
             raise ValueError(f"PDF has no pages: {resolved}")
 
+        start_page = 1
+        end_page = total_pages
+        if page_range is not None:
+            start_page, end_page = page_range
+            if start_page < 1 or end_page > total_pages or start_page > end_page:
+                raise ValueError(
+                    f"Invalid page range {start_page}-{end_page} for PDF with {total_pages} page(s)."
+                )
+
         metadata = doc.metadata or {}
         doc_title = (title or metadata.get("title") or resolved.stem).strip() or resolved.stem
 
         raw_toc = doc.get_toc(simple=True) or []
-        toc_entries: list[TocEntry] = []
+        all_toc_entries: list[TocEntry] = []
         for entry in raw_toc:
             if len(entry) >= 3:
                 level, heading_title, page_num = int(entry[0]), str(entry[1]).strip(), int(entry[2])
                 if heading_title and 1 <= page_num <= total_pages:
-                    toc_entries.append(TocEntry(level=max(1, level), title=heading_title, page=page_num))
+                    all_toc_entries.append(TocEntry(level=max(1, level), title=heading_title, page=page_num))
 
         page_texts: list[tuple[int, str]] = []
-        for idx in range(total_pages):
+        for idx in range(start_page - 1, end_page):
             page = doc[idx]
             page_num = idx + 1
             text = normalize_text(page.get_text("text") or "")
@@ -78,8 +88,9 @@ def extract_pdf(
                 )
             page_texts.append((page_num, text))
 
-        if toc_entries:
-            blocks = _group_pages_by_toc(page_texts, toc_entries, doc_title)
+        if all_toc_entries:
+            blocks = _group_pages_by_toc(page_texts, all_toc_entries, doc_title, start_page=start_page)
+            toc_entries = [t for t in all_toc_entries if start_page <= t.page <= end_page]
         else:
             inferred_toc, blocks = _infer_sections_from_pages(doc, page_texts, doc_title)
             toc_entries = inferred_toc
@@ -131,15 +142,22 @@ def _group_pages_by_toc(
     page_texts: list[tuple[int, str]],
     toc_entries: list[TocEntry],
     doc_title: str,
+    start_page: int = 1,
 ) -> list[_SectionBlock]:
     """Group page texts under embedded TOC hierarchy."""
     # Sort TOC entries by page, preserving document order on ties.
     ordered_toc = sorted(enumerate(toc_entries), key=lambda item: (item[1].page, item[0]))
     entries_by_page: dict[int, list[TocEntry]] = {}
-    for _, entry in ordered_toc:
-        entries_by_page.setdefault(entry.page, []).append(entry)
-
     stack: list[TocEntry] = []
+
+    for _, entry in ordered_toc:
+        if entry.page < start_page:
+            while stack and stack[-1].level >= entry.level:
+                stack.pop()
+            stack.append(entry)
+        else:
+            entries_by_page.setdefault(entry.page, []).append(entry)
+
     blocks: list[_SectionBlock] = []
     current_block: _SectionBlock | None = None
 

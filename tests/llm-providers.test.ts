@@ -16,13 +16,21 @@ function makeJsonResponse(body: unknown, status = 200): Response {
 	});
 }
 
-test("extractJsonString handles raw JSON, markdown fences, and prose prefixes", () => {
+test("extractJsonString handles raw JSON, markdown fences, prose prefixes, and <think> blocks", () => {
 	assert.equal(extractJsonString('{"ok":true}'), '{"ok":true}');
 	assert.equal(extractJsonString('[1, 2, 3]'), "[1, 2, 3]");
 	assert.equal(extractJsonString('```json\n{"a": 1}\n```'), '{"a": 1}');
 	assert.equal(extractJsonString('```\n{"b": 2}\n```'), '{"b": 2}');
 	assert.equal(extractJsonString('Here is the JSON:\n{"c": 3}'), '{"c": 3}');
 	assert.equal(extractJsonString("Result array: [10, 20]"), "[10, 20]");
+	assert.equal(
+		extractJsonString('<think>reasoning with {braces} and [brackets]</think>\n{"ok":true}'),
+		'{"ok":true}',
+	);
+	assert.equal(
+		extractJsonString('<think>step 1</think>\n```json\n{"a":1}\n```'),
+		'{"a":1}',
+	);
 });
 
 test("chatJsonWithRepair succeeds on valid JSON, repairs malformed JSON once, and fails if repair also fails", async () => {
@@ -212,4 +220,60 @@ test("createProviderFromEnv and FakeLlmProvider contract", async () => {
 	assert.deepEqual(await fake.listModels(), ["fake-m"]);
 	assert.equal((await fake.healthCheck()).ok, true);
 	await assert.rejects(() => fake.chat([{ role: "user", content: "2" }]), /no queued responses/);
+});
+
+test("OllamaProvider think control via config, per-call override, createProviderFromEnv, and env vars", async () => {
+	const origFetch = globalThis.fetch;
+	const origTfhNoThink = process.env.TFH_NO_THINK;
+	const origOllamaThink = process.env.OLLAMA_THINK;
+	try {
+		const bodies: Array<Record<string, unknown>> = [];
+		globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			if (init?.body) {
+				bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+			}
+			return makeJsonResponse({ message: { content: "ok" } });
+		}) as typeof fetch;
+
+		delete process.env.TFH_NO_THINK;
+		delete process.env.OLLAMA_THINK;
+
+		const defaultProv = new OllamaProvider({ model: "qwen3:14b" });
+		assert.equal(defaultProv.think, undefined);
+		await defaultProv.chat([{ role: "user", content: "hi" }]);
+		assert.equal("think" in bodies[0]!, false);
+
+		await defaultProv.chat([{ role: "user", content: "hi" }], { think: false });
+		assert.equal(bodies[1]!.think, false);
+
+		const noThinkProv = new OllamaProvider({ model: "qwen3:14b", think: false });
+		assert.equal(noThinkProv.think, false);
+		await noThinkProv.chat([{ role: "user", content: "hi" }]);
+		assert.equal(bodies[2]!.think, false);
+
+		await noThinkProv.chat([{ role: "user", content: "hi" }], { think: true });
+		assert.equal(bodies[3]!.think, true);
+
+		const factoryProv = createProviderFromEnv({ model: "qwen3:14b", think: false }) as OllamaProvider;
+		assert.equal(factoryProv.think, false);
+
+		process.env.TFH_NO_THINK = "1";
+		const envNoThink = new OllamaProvider();
+		assert.equal(envNoThink.think, false);
+		delete process.env.TFH_NO_THINK;
+
+		process.env.OLLAMA_THINK = "false";
+		const envOllamaFalse = new OllamaProvider();
+		assert.equal(envOllamaFalse.think, false);
+
+		process.env.OLLAMA_THINK = "true";
+		const envOllamaTrue = new OllamaProvider();
+		assert.equal(envOllamaTrue.think, true);
+	} finally {
+		globalThis.fetch = origFetch;
+		if (origTfhNoThink === undefined) delete process.env.TFH_NO_THINK;
+		else process.env.TFH_NO_THINK = origTfhNoThink;
+		if (origOllamaThink === undefined) delete process.env.OLLAMA_THINK;
+		else process.env.OLLAMA_THINK = origOllamaThink;
+	}
 });

@@ -20,29 +20,40 @@ npm run tfh -- health
 ## OSTEP Quickstart
 
 ```sh
-# 1. Ingest a PDF chapter (or full book) into SQLite using Ollama
-npm run tfh -- ingest ./ostep-cpu-mechanisms.pdf --domain operating_systems --title "OSTEP: LDE"
+# 1. Ingest a PDF chapter (or page range, skipping Contents/Preface) into SQLite using Ollama
+# Pass --no-think (or TFH_NO_THINK=1) to disable reasoning tokens on local reasoning models (e.g. qwen3)
+npm run tfh -- ingest ./ostep.pdf --domain operating_systems --pages 22-41 --skip-front-matter --no-think --title "OSTEP Cap 1"
 
 # (Optional) Skeleton-only ingestion without LLM calls:
 npm run tfh -- ingest ./ostep-cpu-mechanisms.pdf --domain operating_systems --no-llm
 
-# 2. See what to study next (topological prerequisites + gap prioritization)
+# 2. See what to study next (topological prerequisites + gaps + FSRS-6 due reviews)
 npm run tfh -- roadmap
+npm run tfh -- roadmap --due
 
-# 3. Run an interactive study session (active_recall | self_explanation | interleaving | practical_transfer)
+# 3. Run an interactive multi-line study session (submit with '.' / 'END' / --delimiter, or use --editor / '/edit')
 npm run tfh -- study --mode self_explanation
+npm run tfh -- study --mode practical_transfer --editor
 
 # 4. Inspect Career Skill Radar, bottlenecks, mode failure rates, and calibration alerts
 npm run tfh -- stats
+
+# 5. Open the lightweight local visualizer (Hexagonal Radar + Interactive Graph + Inspector)
+npm run serve
 ```
 
 ## Inter-Book Linking & LearnHarness Bridge
 
 ```sh
-# Suggest cross-book links (saved as 'suggested' until you approve)
+# Suggest cross-book links (LLM or deterministic --no-llm), saved as 'suggested' until you approve
 npm run tfh -- graph link <docA_id> <docB_id>
-npm run tfh -- graph review-links
+npm run tfh -- graph link <docA_id> <docB_id> --no-llm
+npm run tfh -- graph review-links --cross-book
 npm run tfh -- graph approve-link <relation_id>
+npm run tfh -- graph approve-link --all
+
+# Or add an explicit cross-book edge directly
+npm run tfh -- graph add-link <source_topic_id> <target_topic_id> --type deepens --rationale "Hardware PTE walk"
 
 # Export study notes as Markdown for LearnHarness
 npm run tfh -- export-learnharness --out ./lh-export
@@ -69,7 +80,7 @@ Register `tutor-from-hell` in your MCP client config:
 }
 ```
 
-Exposed tools: `tfh_get_radar`, `tfh_get_roadmap`, `tfh_list_topics`, `tfh_get_topic_context`, `tfh_record_attempt`, `tfh_get_stats`.
+Exposed tools: `tfh_get_radar`, `tfh_get_roadmap`, `tfh_get_due_reviews`, `tfh_list_topics`, `tfh_get_topic_context`, `tfh_record_attempt`, `tfh_get_stats`, `tfh_list_pending_links`, `tfh_review_link`.
 
 ## Tests & CI
 

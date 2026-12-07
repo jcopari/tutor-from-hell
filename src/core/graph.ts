@@ -13,6 +13,76 @@ export function canonicalizeKey(title: string): string {
 	return stripped || "topic";
 }
 
+const UPPERCASE_ACRONYMS = new Set([
+	"os",
+	"cpu",
+	"tlb",
+	"api",
+	"io",
+	"sql",
+	"tcp",
+	"ip",
+	"udp",
+	"http",
+	"ram",
+	"ssd",
+	"hdd",
+	"raid",
+	"mlfq",
+	"fifo",
+	"sjf",
+	"lde",
+	"lru",
+	"pid",
+	"pte",
+	"mmu",
+	"vm",
+	"vmm",
+	"afs",
+	"nfs",
+	"posix",
+	"unix",
+	"id",
+]);
+
+const MINOR_TITLE_WORDS = new Set(["in", "of", "on", "to", "for", "and", "the", "a", "an", "by", "with"]);
+
+/**
+ * Convert snake_case LLM titles (e.g. `abstraction_in_os_design`) into readable Title Case,
+ * while leaving human-formatted titles untouched.
+ */
+export function normalizeTopicTitle(rawTitle: string): string {
+	const trimmed = rawTitle.trim();
+	if (!trimmed || !trimmed.includes("_") || trimmed.includes(" ")) {
+		return trimmed;
+	}
+	const parts = trimmed.split(/_+/).filter(Boolean);
+	if (parts.length === 0) return trimmed;
+	return parts
+		.map((part, idx) => {
+			const lower = part.toLowerCase();
+			if (UPPERCASE_ACRONYMS.has(lower)) {
+				return lower.toUpperCase();
+			}
+			if (idx > 0 && MINOR_TITLE_WORDS.has(lower)) {
+				return lower;
+			}
+			return lower.charAt(0).toUpperCase() + lower.slice(1);
+		})
+		.join(" ");
+}
+
+const FRONT_MATTER_LEAF_RE =
+	/^(?:table\s+of\s+)?contents$|^preface$|^foreword$|^acknowledg(?:e)?ments?$|^index$|^colophon$|^about\s+the\s+authors?$|^bibliography$|^references$/i;
+
+/**
+ * Identify non-content book sections (TOC, Preface, Index) so batch LLM extraction can skip them.
+ */
+export function isFrontMatterSection(sectionRef: string): boolean {
+	const leaf = sectionRef.split(">").pop()?.trim() ?? "";
+	return FRONT_MATTER_LEAF_RE.test(leaf);
+}
+
 export interface PrereqEdgeLike {
 	source_topic_id: string;
 	target_topic_id: string;
@@ -179,4 +249,117 @@ export function computeDownstreamDependents(
 	}
 
 	return result;
+}
+
+export interface CrossBookCandidate {
+	source_topic_id: string;
+	target_topic_id: string;
+	relation_type: RelationType;
+	confidence: number;
+	rationale: string;
+	matched_tokens: string[];
+}
+
+const CROSS_BOOK_STOPWORDS = new Set([
+	"the",
+	"and",
+	"for",
+	"with",
+	"from",
+	"into",
+	"of",
+	"in",
+	"on",
+	"to",
+	"a",
+	"an",
+	"by",
+	"chapter",
+	"section",
+	"introduction",
+	"overview",
+	"part",
+]);
+
+function extractTopicTokens(title: string, canonicalKey: string): string[] {
+	const parts = [canonicalizeKey(canonicalKey), canonicalizeKey(title)];
+	const seen = new Set<string>();
+	for (const part of parts) {
+		for (const tok of part.split("-")) {
+			if (tok.length < 2 || CROSS_BOOK_STOPWORDS.has(tok)) continue;
+			seen.add(tok);
+		}
+	}
+	return [...seen];
+}
+
+/**
+ * Deterministically rank candidate cross-book concept links using canonical keys and token overlap.
+ */
+export function findCrossBookCandidates(
+	topicsA: ReadonlyArray<{ id: string; title: string; canonical_key: string; summary?: string }>,
+	topicsB: ReadonlyArray<{ id: string; title: string; canonical_key: string; summary?: string }>,
+	opts: { minScore?: number; maxLinks?: number; excludeTopicIds?: ReadonlySet<string> } = {},
+): CrossBookCandidate[] {
+	const minScore = opts.minScore ?? 0.34;
+	const maxLinks = opts.maxLinks ?? 25;
+	const exclude = opts.excludeTopicIds;
+
+	const tokensB = topicsB
+		.filter((b) => !exclude?.has(b.id))
+		.map((b) => ({
+			topic: b,
+			key: canonicalizeKey(b.canonical_key || b.title),
+			tokens: extractTopicTokens(b.title, b.canonical_key),
+		}));
+
+	const candidates: CrossBookCandidate[] = [];
+	for (const a of topicsA) {
+		if (exclude?.has(a.id)) continue;
+		const keyA = canonicalizeKey(a.canonical_key || a.title);
+		const tokA = extractTopicTokens(a.title, a.canonical_key);
+		if (tokA.length === 0) continue;
+		const setA = new Set(tokA);
+
+		for (const entryB of tokensB) {
+			if (a.id === entryB.topic.id || entryB.tokens.length === 0) continue;
+			const setB = new Set(entryB.tokens);
+			const matched = tokA.filter((t) => setB.has(t)).sort();
+			if (matched.length === 0) continue;
+
+			let score: number;
+			if (keyA === entryB.key) {
+				score = 0.95;
+			} else {
+				const unionSize = new Set([...setA, ...setB]).size;
+				const jaccard = matched.length / unionSize;
+				const minLen = Math.min(setA.size, setB.size);
+				const overlap = matched.length / minLen;
+				score = 0.45 * jaccard + 0.55 * overlap;
+				if (matched.length === minLen) {
+					score = Math.min(0.9, score + 0.15);
+				}
+			}
+
+			if (score >= minScore) {
+				candidates.push({
+					source_topic_id: a.id,
+					target_topic_id: entryB.topic.id,
+					relation_type: "related_to",
+					confidence: Number(score.toFixed(2)),
+					rationale: `Shared concept terms: ${matched.join(", ")}`,
+					matched_tokens: matched,
+				});
+			}
+		}
+	}
+
+	candidates.sort((x, y) => {
+		if (y.confidence !== x.confidence) return y.confidence - x.confidence;
+		const srcCmp = x.source_topic_id.localeCompare(y.source_topic_id);
+		if (srcCmp !== 0) return srcCmp;
+		return x.target_topic_id.localeCompare(y.target_topic_id);
+	});
+
+	return candidates.slice(0, maxLinks);
 }

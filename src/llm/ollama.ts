@@ -10,6 +10,15 @@ export interface OllamaProviderConfig {
 	host?: string;
 	model?: string;
 	timeoutMs?: number;
+	think?: boolean;
+}
+
+function parseOptionalBooleanEnv(raw: string | undefined): boolean | undefined {
+	if (!raw) return undefined;
+	const lower = raw.trim().toLowerCase();
+	if (lower === "1" || lower === "true" || lower === "yes") return true;
+	if (lower === "0" || lower === "false" || lower === "no") return false;
+	return undefined;
 }
 
 interface OllamaChatResponse {
@@ -26,12 +35,20 @@ export class OllamaProvider implements LlmProvider {
 	readonly host: string;
 	readonly model: string;
 	readonly defaultTimeoutMs: number;
+	readonly think: boolean | undefined;
 
 	constructor(config: OllamaProviderConfig = {}) {
 		const rawHost = config.host || process.env.OLLAMA_HOST || "http://127.0.0.1:11434";
 		this.host = rawHost.replace(/\/+$/, "");
 		this.model = config.model || process.env.OLLAMA_MODEL || "qwen2.5:14b";
 		this.defaultTimeoutMs = config.timeoutMs ?? 120_000;
+		if (typeof config.think === "boolean") {
+			this.think = config.think;
+		} else if (parseOptionalBooleanEnv(process.env.TFH_NO_THINK) === true) {
+			this.think = false;
+		} else {
+			this.think = parseOptionalBooleanEnv(process.env.OLLAMA_THINK);
+		}
 	}
 
 	async chat(messages: ReadonlyArray<ChatMessage>, opts: ChatOptions = {}): Promise<string> {
@@ -50,6 +67,10 @@ export class OllamaProvider implements LlmProvider {
 			};
 			if (opts.jsonMode) {
 				body.format = "json";
+			}
+			const effectiveThink = opts.think ?? this.think;
+			if (typeof effectiveThink === "boolean") {
+				body.think = effectiveThink;
 			}
 
 			const response = await fetch(`${this.host}/api/chat`, {

@@ -13,6 +13,7 @@ export interface ProviderFactoryOverrides {
 	host?: string;
 	apiBase?: string;
 	apiKey?: string;
+	think?: boolean;
 }
 
 export function createProviderFromEnv(overrides: ProviderFactoryOverrides = {}): LlmProvider {
@@ -32,5 +33,6 @@ export function createProviderFromEnv(overrides: ProviderFactoryOverrides = {}):
 	return new OllamaProvider({
 		host: overrides.host,
 		model: overrides.model,
+		think: overrides.think,
 	});
 }

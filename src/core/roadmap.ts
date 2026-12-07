@@ -1,3 +1,4 @@
+import { isDue, type FsrsSchedule } from "./fsrs.ts";
 import { computeDownstreamDependents, topologicalSortTopics } from "./graph.ts";
 import type {
 	BottleneckReport,
@@ -6,9 +7,32 @@ import type {
 	RoadmapRecommendation,
 	Topic,
 	TopicDomain,
+	TopicFsrsSummary,
 	TopicMastery,
 	TopicRelation,
 } from "./types.ts";
+
+export function summarizeFsrsSchedule(
+	schedule: FsrsSchedule,
+	now: Date = new Date(),
+): TopicFsrsSummary {
+	const nowMs = now.getTime();
+	const dueBool = isDue(schedule, nowMs);
+	const overdueDays = dueBool
+		? Math.max(0, Number(((nowMs - schedule.due) / 86_400_000).toFixed(2)))
+		: 0;
+	return {
+		state: schedule.state,
+		due_at: new Date(schedule.due).toISOString(),
+		is_due: dueBool,
+		overdue_days: overdueDays,
+		scheduled_days: schedule.scheduled_days,
+		reps: schedule.reps,
+		lapses: schedule.lapses,
+		stability: schedule.stability,
+		difficulty: schedule.difficulty,
+	};
+}
 
 /**
  * Compute the macro career Skill Radar comparing current topic mastery against career targets.
@@ -90,9 +114,12 @@ export interface RecommendNextInput {
 	topicDomains: ReadonlyArray<TopicDomain>;
 	relations: ReadonlyArray<TopicRelation>;
 	masteryByTopic: ReadonlyMap<string, TopicMastery>;
+	scheduleByTopic?: ReadonlyMap<string, FsrsSchedule>;
 	radar: ReadonlyArray<DomainRadarEntry>;
 	domainFilter?: string;
 	limit?: number;
+	now?: Date;
+	onlyDue?: boolean;
 }
 
 const PREREQ_READY_THRESHOLD = 0.6;
@@ -183,6 +210,7 @@ export function recommendNextTopics(input: RecommendNextInput): {
 
 	const candidates: RoadmapRecommendation[] = [];
 	const totalTopics = Math.max(1, input.topics.length);
+	const now = input.now ?? new Date();
 
 	for (const topic of input.topics) {
 		const domains = domainsByTopic.get(topic.id) ?? [];
@@ -191,7 +219,13 @@ export function recommendNextTopics(input: RecommendNextInput): {
 		}
 
 		const mastery = input.masteryByTopic.get(topic.id) ?? emptyMastery(topic.id);
-		if (mastery.derived_status === "consolidated") {
+		const schedule = input.scheduleByTopic?.get(topic.id);
+		const fsrs = schedule ? summarizeFsrsSchedule(schedule, now) : null;
+
+		if (input.onlyDue && !fsrs?.is_due) {
+			continue;
+		}
+		if (mastery.derived_status === "consolidated" && !fsrs?.is_due) {
 			continue;
 		}
 
@@ -219,6 +253,14 @@ export function recommendNextTopics(input: RecommendNextInput): {
 			reasons.push(`Blocked by ${blocking.length} prerequisite(s): ${blocking.join(", ")}`);
 		}
 
+		if (fsrs?.is_due) {
+			reasons.push(
+				`FSRS review due (${fsrs.overdue_days > 0 ? `${fsrs.overdue_days}d overdue` : "due now"})`,
+			);
+		} else if (fsrs && fsrs.state === 2) {
+			reasons.push(`Consolidating (next FSRS review ${fsrs.due_at.slice(0, 10)})`);
+		}
+
 		if (downstreamCount > 0 && mastery.overall_score < BOTTLENECK_THRESHOLD) {
 			reasons.push(`Prerequisite bottleneck: unlocks ${downstreamCount} downstream topic(s)`);
 		}
@@ -236,9 +278,15 @@ export function recommendNextTopics(input: RecommendNextInput): {
 
 		// Unlocked topics and weak root prerequisites outrank blocked topics.
 		const gatePenalty = unlocked ? 0 : -100;
+		const fsrsAdjustment = fsrs?.is_due
+			? 40 + Math.min(30, fsrs.overdue_days * 5)
+			: fsrs && fsrs.state === 2
+				? -25
+				: 0;
 		const priorityScore = Number(
 			(
 				gatePenalty +
+				fsrsAdjustment +
 				downstreamCount * 25 +
 				(1 - mastery.overall_score) * 30 +
 				overconfidence * 15 +
@@ -250,6 +298,7 @@ export function recommendNextTopics(input: RecommendNextInput): {
 		candidates.push({
 			topic,
 			mastery,
+			fsrs,
 			priority_score: priorityScore,
 			unlocked,
 			blocking_prerequisites: blocking,

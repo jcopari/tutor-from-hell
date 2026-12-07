@@ -14,6 +14,7 @@ import {
 	resolveExtractorDir,
 	runPythonExtractor,
 	suggestCrossBookLinks,
+	suggestCrossBookLinksDeterministic,
 } from "../src/engine/index.ts";
 import { FakeLlmProvider } from "../src/llm/index.ts";
 import { TutorStore } from "../src/store/sqlite.ts";
@@ -290,12 +291,19 @@ test("Engine edge cases: cycle rejection, canonical merge, cross-book suggestion
 								confidence: 0.9,
 								rationale: "TLB accelerates virtual memory translation",
 							},
-							// Cyclic prerequisite link: tlb -> vm when vm -> pt; first test valid cross-book prereq then cycle
+							// Cross-book cycle (tlb -> vm when vm -> pt -> tlb exists) must be rejected
 							{
-								source_topic_id: pt.id,
+								source_topic_id: tlb.id,
 								target_topic_id: vm.id,
 								relation_type: "prerequisite_of",
 								confidence: 0.8,
+							},
+							// Intra-book pair (pt -> vm within doc_a) must be skipped
+							{
+								source_topic_id: pt.id,
+								target_topic_id: vm.id,
+								relation_type: "related_to",
+								confidence: 0.7,
 							},
 						],
 					});
@@ -342,9 +350,19 @@ test("Engine edge cases: cycle rejection, canonical merge, cross-book suggestion
 		});
 		store.addTopicDomain(tlbTopic.id, "computer_architecture");
 
+		// Seed approved prerequisite chain: virtual-memory -> page-tables -> tlb-cache
+		const ptTopic = store.findTopicByCanonicalKey("doc_a", "page-tables")!;
+		store.addRelation({
+			source_topic_id: ptTopic.id,
+			target_topic_id: tlbTopic.id,
+			relation_type: "prerequisite_of",
+			status: "approved",
+		});
+
 		const linkReport = await suggestCrossBookLinks(store, llm, "doc_a", "doc_b");
 		assert.equal(linkReport.suggested_count, 1);
 		assert.equal(linkReport.skipped_cycles, 1);
+		assert.equal(linkReport.skipped_intrabook, 1);
 
 		const pending = store.listRelations({ status: "suggested" });
 		assert.equal(pending.length, 1);
@@ -376,6 +394,317 @@ test("Engine edge cases: cycle rejection, canonical merge, cross-book suggestion
 		const diag = getDiagnosticsReport(store);
 		assert.equal(diag.slow_topics.length, 1);
 		assert.equal(diag.slow_topics[0]!.topic_id, vmTopic.id);
+	} finally {
+		store.close();
+	}
+});
+
+test("ingestBundleIntoStore skips malformed LLM relations and non-string domains without crashing", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const bundle = {
+			schema_version: 1,
+			document: {
+				id: "doc_malformed",
+				title: "Malformed Test",
+				file_path: "/tmp/malformed.md",
+				checksum: "ccc",
+				domain_area: "operating_systems",
+				total_pages: 1,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{
+					id: "doc_malformed_c0000",
+					chunk_index: 0,
+					section_ref: "Intro",
+					heading_path: ["Intro"],
+					page_start: 1,
+					page_end: 1,
+					content: "OS acts as a resource manager.",
+					char_count: 30,
+					token_estimate: 8,
+				},
+			],
+		};
+		const llm = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					topics: [
+						{ title: "Resource Manager", canonical_key: "resource-manager", summary: "OS role", domains: [null, 123, "systems"] },
+					],
+					relations: [
+						{ source_key: "resource-manager" }, // missing target_key & relation_type
+						{ target_key: "resource-manager", relation_type: "related_to" }, // missing source_key
+						{ source_key: "resource-manager", target_key: "intro", relation_type: null }, // non-string relation_type
+					],
+				}),
+			],
+		});
+
+		const report = await ingestBundleIntoStore(store, bundle, llm);
+		assert.equal(report.topics_created, 1);
+	} finally {
+		store.close();
+	}
+});
+
+test("ingestBundleIntoStore skips front-matter chunks when skipFrontMatter is true and normalizes snake_case titles", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const bundle = {
+			schema_version: 1,
+			document: {
+				id: "doc_frontmatter",
+				title: "OSTEP Book",
+				file_path: "/tmp/ostep.md",
+				checksum: "ddd",
+				domain_area: "operating_systems",
+				total_pages: 3,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{
+					id: "doc_frontmatter_c0000",
+					chunk_index: 0,
+					section_ref: "Contents",
+					heading_path: ["Contents"],
+					page_start: 1,
+					page_end: 1,
+					content: "Chapter 1 ... Chapter 2 ...",
+					char_count: 27,
+					token_estimate: 7,
+				},
+				{
+					id: "doc_frontmatter_c0001",
+					chunk_index: 1,
+					section_ref: "Preface",
+					heading_path: ["Preface"],
+					page_start: 2,
+					page_end: 2,
+					content: "Welcome to OSTEP.",
+					char_count: 17,
+					token_estimate: 5,
+				},
+				{
+					id: "doc_frontmatter_c0002",
+					chunk_index: 2,
+					section_ref: "02 Introduction to Operating Systems",
+					heading_path: ["02 Introduction to Operating Systems"],
+					page_start: 3,
+					page_end: 3,
+					content: "Reliability and persistence are central.",
+					char_count: 40,
+					token_estimate: 10,
+				},
+			],
+		};
+
+		const llm = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					topics: [{ title: "system_reliability", canonical_key: "system-reliability", summary: "Fault tolerance." }],
+					relations: [],
+				}),
+			],
+		});
+
+		const report = await ingestBundleIntoStore(store, bundle, llm, { skipFrontMatter: true });
+		assert.equal(llm.calls.length, 1);
+		assert.equal(report.chunks_skipped_front_matter, 2);
+		assert.equal(report.topics_created, 1);
+		const topic = store.findTopicByCanonicalKey("doc_frontmatter", "system-reliability")!;
+		assert.equal(topic.title, "System Reliability");
+	} finally {
+		store.close();
+	}
+});
+
+test("getDiagnosticsReport returns sorted FSRS due_reviews and due_count", () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const tOld = store.upsertTopic({ id: "t_old", title: "Old Overdue" });
+		const tMid = store.upsertTopic({ id: "t_mid", title: "Mid Overdue" });
+		const tFuture = store.upsertTopic({ id: "t_future", title: "Future Review" });
+		for (const t of [tOld, tMid, tFuture]) {
+			store.addTopicDomain(t.id, "operating_systems");
+		}
+
+		store.recordAttempt({
+			topic_id: tOld.id,
+			mode_id: "active_recall",
+			timestamp: "2026-11-10T10:00:00Z",
+			duration_ms: 5000,
+			self_rating: 4,
+		});
+		store.recordAttempt({
+			topic_id: tMid.id,
+			mode_id: "active_recall",
+			timestamp: "2026-11-28T10:00:00Z",
+			duration_ms: 5000,
+			self_rating: 4,
+		});
+		store.recordAttempt({
+			topic_id: tFuture.id,
+			mode_id: "active_recall",
+			timestamp: "2026-12-06T10:00:00Z",
+			duration_ms: 5000,
+			self_rating: 4,
+		});
+
+		const diag = getDiagnosticsReport(store, { now: new Date("2026-12-06T12:00:00Z") });
+		assert.equal(diag.due_count, 2);
+		assert.equal(diag.due_reviews.length, 2);
+		assert.equal(diag.due_reviews[0]!.topic_id, "t_old");
+		assert.equal(diag.due_reviews[1]!.topic_id, "t_mid");
+		assert.ok(diag.due_reviews[0]!.fsrs.overdue_days > diag.due_reviews[1]!.fsrs.overdue_days);
+	} finally {
+		store.close();
+	}
+});
+
+test("Multi-book OSTEP <-> CSAPP: deterministic cross-linking, curation, and interleaving", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const ostepBundle = {
+			schema_version: 1,
+			document: {
+				id: "doc_ostep",
+				title: "OSTEP Virtualization",
+				file_path: "/tmp/ostep.md",
+				checksum: "ostep1",
+				domain_area: "operating_systems",
+				total_pages: 3,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{
+					id: "ostep_c0",
+					chunk_index: 0,
+					section_ref: "Virtual Memory",
+					heading_path: ["Virtual Memory"],
+					page_start: 1,
+					page_end: 1,
+					content: "OS virtualizes memory per process.",
+					char_count: 35,
+					token_estimate: 8,
+				},
+				{
+					id: "ostep_c1",
+					chunk_index: 1,
+					section_ref: "Page Tables",
+					heading_path: ["Page Tables"],
+					page_start: 2,
+					page_end: 2,
+					content: "Linear and multi-level page tables map virtual pages.",
+					char_count: 53,
+					token_estimate: 12,
+				},
+				{
+					id: "ostep_c2",
+					chunk_index: 2,
+					section_ref: "TLB Caching",
+					heading_path: ["TLB Caching"],
+					page_start: 3,
+					page_end: 3,
+					content: "The TLB caches address translations in hardware.",
+					char_count: 48,
+					token_estimate: 10,
+				},
+			],
+		};
+
+		const csappBundle = {
+			schema_version: 1,
+			document: {
+				id: "doc_csapp",
+				title: "CSAPP Systems",
+				file_path: "/tmp/csapp.md",
+				checksum: "csapp1",
+				domain_area: "computer_architecture",
+				total_pages: 3,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{
+					id: "csapp_c0",
+					chunk_index: 0,
+					section_ref: "Virtual Memory",
+					heading_path: ["Virtual Memory"],
+					page_start: 1,
+					page_end: 1,
+					content: "Hardware + OS cooperation for virtual address spaces.",
+					char_count: 53,
+					token_estimate: 12,
+				},
+				{
+					id: "csapp_c1",
+					chunk_index: 1,
+					section_ref: "Multi-Level Page Tables",
+					heading_path: ["Multi-Level Page Tables"],
+					page_start: 2,
+					page_end: 2,
+					content: "Core i7 four-level page table walk.",
+					char_count: 35,
+					token_estimate: 9,
+				},
+				{
+					id: "csapp_c2",
+					chunk_index: 2,
+					section_ref: "TLB Address Translation",
+					heading_path: ["TLB Address Translation"],
+					page_start: 3,
+					page_end: 3,
+					content: "TLB set index and tag lookup during address translation.",
+					char_count: 56,
+					token_estimate: 12,
+				},
+			],
+		};
+
+		await ingestBundleIntoStore(store, ostepBundle, undefined, { useLlm: false });
+		await ingestBundleIntoStore(store, csappBundle, undefined, { useLlm: false });
+
+		const linkReport = suggestCrossBookLinksDeterministic(store, "doc_ostep", "doc_csapp");
+		assert.ok(linkReport.suggested_count >= 2);
+		assert.ok(linkReport.candidates_evaluated >= 2);
+
+		const suggested = store.listRelations({ status: "suggested" });
+		assert.equal(suggested.length, linkReport.suggested_count);
+		for (const rel of suggested) {
+			const src = store.getTopic(rel.source_topic_id)!;
+			const tgt = store.getTopic(rel.target_topic_id)!;
+			assert.notEqual(src.document_id, tgt.document_id);
+		}
+
+		// Approve the Virtual Memory cross-book link and verify interleaving sees the neighbor from CSAPP
+		const ostepVm = store.findTopicByCanonicalKey("doc_ostep", "virtual-memory")!;
+		const vmRel = suggested.find(
+			(r) => r.source_topic_id === ostepVm.id || r.target_topic_id === ostepVm.id,
+		)!;
+		assert.ok(vmRel);
+		store.updateRelationStatus(vmRel.id, "approved");
+
+		const llm = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					prompt: "Compare OSTEP Virtual Memory abstraction with CSAPP hardware address translation.",
+					expected_points: ["OS policy vs hardware MMU"],
+				}),
+			],
+		});
+		const challenge = await generateStudyChallenge(store, llm, ostepVm.id, "interleaving");
+		assert.match(challenge.prompt, /OSTEP.*CSAPP/);
+		const promptUserMsg = llm.calls[0]!.messages[1]!.content;
+		assert.match(promptUserMsg, /Virtual Memory/);
 	} finally {
 		store.close();
 	}
