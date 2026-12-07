@@ -71,6 +71,12 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 		document_id: "doc_ostep",
 	});
 	store.addTopicDomain(overdueTopic.id, "operating_systems", 1.0);
+	store.addRelation({
+		source_topic_id: overdueTopic.id,
+		target_topic_id: topic.id,
+		relation_type: "prerequisite_of",
+		status: "approved",
+	});
 	store.recordAttempt({
 		topic_id: overdueTopic.id,
 		mode_id: "active_recall",
@@ -136,10 +142,11 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 
 		const listRes = await rpc(3, "tools/list");
 		const tools = (listRes.result as { tools: Array<{ name: string }> }).tools;
-		assert.equal(tools.length, 9);
+		assert.equal(tools.length, 10);
 		assert.ok(tools.some((t) => t.name === "tfh_get_due_reviews"));
 		assert.ok(tools.some((t) => t.name === "tfh_list_pending_links"));
 		assert.ok(tools.some((t) => t.name === "tfh_review_link"));
+		assert.ok(tools.some((t) => t.name === "tfh_get_probe_plan"));
 
 		const radarRes = await rpc(4, "tools/call", { name: "tfh_get_radar", arguments: {} });
 		const radarParsed = JSON.parse(
@@ -283,6 +290,16 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 			arguments: { relation_id: "rel_missing", status: "approved" },
 		});
 		assert.equal((missingReviewRes.result as { isError: boolean }).isError, true);
+
+		const probePlanRes = await rpc(19, "tools/call", {
+			name: "tfh_get_probe_plan",
+			arguments: { topic_id: "top_ostep_paging" },
+		});
+		const probePlanParsed = JSON.parse(
+			(probePlanRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+		) as { steps: Array<{ topic: { id: string } }> };
+		assert.equal(probePlanParsed.steps.length, 1);
+		assert.equal(probePlanParsed.steps[0]!.topic.id, "top_ostep_lde");
 
 		// Error cases
 		const parseErr = await rawLine("{not json");

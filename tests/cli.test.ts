@@ -60,6 +60,7 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		assert.match(helpRes.stdout, /--delimiter/);
 		assert.match(helpRes.stdout, /--blind/);
 		assert.match(helpRes.stdout, /--mode auto\|/);
+		assert.match(helpRes.stdout, /tfh probe/);
 
 		const initRes = await runCli(["init"], dbPath);
 		assert.equal(initRes.code, 0);
@@ -529,6 +530,97 @@ writeFileSync(p, head + "\\nEditor line 1\\n\\nEditor line 2\\n", "utf-8");
 			assert.equal(attempts[1]!.user_response, "Editor line 1\n\nEditor line 2");
 			assert.equal(attempts[1]!.confidence_pre, 3);
 			assert.equal(attempts[2]!.confidence_pre, 2);
+		} finally {
+			checkStore.close();
+		}
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("CLI probe: inspects prerequisite plan (--plan) and runs interactive diagnostic probe stopping at first gap", async () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-probe-cli-"));
+	const dbPath = path.join(tmpDir, "probe.db");
+
+	const store = new TutorStore(dbPath);
+	const a = store.upsertTopic({ id: "top_probe_a", title: "CPU Modes", summary: "User vs kernel privilege rings" });
+	const b = store.upsertTopic({ id: "top_probe_b", title: "System Calls", summary: "Trap instruction invocation" });
+	const target = store.upsertTopic({ id: "top_probe_t", title: "Process Scheduling", summary: "Preemptive scheduling" });
+	for (const t of [a, b, target]) store.addTopicDomain(t.id, "operating_systems", 1.0);
+	store.addRelation({ source_topic_id: a.id, target_topic_id: b.id, relation_type: "prerequisite_of", status: "approved" });
+	store.addRelation({ source_topic_id: b.id, target_topic_id: target.id, relation_type: "prerequisite_of", status: "approved" });
+	store.close();
+
+	const planRes = await runCli(["probe", target.id, "--plan", "--json"], dbPath);
+	assert.equal(planRes.code, 0, planRes.stderr);
+	const planJson = JSON.parse(planRes.stdout) as { steps: Array<{ topic: { id: string } }> };
+	assert.deepEqual(
+		planJson.steps.map((s) => s.topic.id),
+		[a.id, b.id],
+	);
+
+	const server = http.createServer(async (req, res) => {
+		const chunks: Buffer[] = [];
+		for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+		const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as {
+			messages?: Array<{ content: string }>;
+		};
+		const joined = (body.messages ?? []).map((m) => m.content).join("\n");
+		const content = joined.includes("Learner's Answer:")
+			? JSON.stringify({
+					ai_outcome: "fail",
+					ai_score: 0.25,
+					missing_concepts: ["Privilege level bit in CPU"],
+					feedback: "Missed hardware privilege ring distinction.",
+					reference_answer: "CPU tracks current privilege level in hardware.",
+				})
+			: JSON.stringify({
+					prompt: "What prevents user programs from running privileged hardware instructions?",
+					expected_points: ["Privilege ring bit"],
+				});
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+	const addr = server.address() as { port: number };
+
+	try {
+		const probeOut = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+			const child = spawn(
+				process.execPath,
+				[CLI_PATH, "probe", target.id, "--provider", "openai-compat", "--model", "mock-m"],
+				{
+					env: {
+						...process.env,
+						TFH_DB_PATH: dbPath,
+						TFH_API_BASE: `http://127.0.0.1:${addr.port}/v1`,
+					},
+					stdio: ["pipe", "pipe", "pipe"],
+				},
+			);
+			let stdout = "";
+			let stderr = "";
+			child.stdout.on("data", (d) => {
+				stdout += String(d);
+			});
+			child.stderr.on("data", (d) => {
+				stderr += String(d);
+			});
+			child.once("exit", (code) => resolve({ code, stdout, stderr }));
+			child.stdin.write("Weak guess.\n.\n3\n");
+			child.stdin.end();
+		});
+
+		assert.equal(probeOut.code, 0, probeOut.stderr);
+		assert.match(probeOut.stdout, /GAP FOUND/);
+		assert.match(probeOut.stdout, new RegExp(a.id));
+
+		const checkStore = new TutorStore(dbPath);
+		try {
+			const attemptsA = checkStore.listAttempts({ topicId: a.id });
+			assert.equal(attemptsA.length, 1);
+			assert.equal(attemptsA[0]!.confidence_pre, 3);
 		} finally {
 			checkStore.close();
 		}

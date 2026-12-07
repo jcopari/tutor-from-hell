@@ -196,3 +196,37 @@ export function buildEvaluationMessages(params: {
 		},
 	];
 }
+
+export function buildProbeQuestionMessages(params: {
+	stepTopic: Topic;
+	targetTopic: Topic;
+	chunks: ReadonlyArray<Chunk>;
+}): ChatMessage[] {
+	const chunkBlock =
+		params.chunks.length > 0
+			? params.chunks
+					.slice(0, 2)
+					.map((c) => `[${c.section_ref}, pp. ${c.page_start}-${c.page_end}]\n${c.content}`)
+					.join("\n\n---\n\n")
+			: "(No source chunks linked yet; rely on topic title and summary.)";
+
+	return [
+		{
+			role: "system",
+			content:
+				"You are a concise diagnostic tutor measuring prerequisite readiness.\n" +
+				"Ask ONE short, sharp diagnostic question on the Prerequisite Topic specifically testing the mechanism required to understand the Target Topic.\n" +
+				"Do NOT reveal the answer.\n" +
+				"Return valid JSON ONLY matching:\n" +
+				'{\n  "prompt": string,\n  "expected_points": string[]\n}',
+		},
+		{
+			role: "user",
+			content:
+				`Prerequisite Topic: ${params.stepTopic.title}\n` +
+				`Prerequisite Summary: ${params.stepTopic.summary || "(none)"}\n` +
+				`Target Goal Topic: ${params.targetTopic.title}\n\n` +
+				`Source Textbook Evidence:\n${chunkBlock}`,
+		},
+	];
+}

@@ -363,3 +363,42 @@ export function findCrossBookCandidates(
 
 	return candidates.slice(0, maxLinks);
 }
+
+/**
+ * Collect strict prerequisite ancestors of `targetTopicId` over approved `prerequisite_of` edges,
+ * ordered foundational-first via topological sort.
+ */
+export function collectPrerequisiteAncestors(
+	targetTopicId: string,
+	edges: ReadonlyArray<PrereqEdgeLike>,
+): string[] {
+	const reverseAdj = new Map<string, string[]>();
+	const approvedEdges: PrereqEdgeLike[] = [];
+	for (const edge of edges) {
+		if (edge.relation_type !== "prerequisite_of" || edge.status !== "approved") continue;
+		if (edge.source_topic_id === edge.target_topic_id) continue;
+		approvedEdges.push(edge);
+		const list = reverseAdj.get(edge.target_topic_id);
+		if (list) list.push(edge.source_topic_id);
+		else reverseAdj.set(edge.target_topic_id, [edge.source_topic_id]);
+	}
+
+	const ancestors = new Set<string>();
+	const queue: string[] = [...(reverseAdj.get(targetTopicId) ?? [])];
+	while (queue.length > 0) {
+		const curr = queue.shift()!;
+		if (curr === targetTopicId || ancestors.has(curr)) continue;
+		ancestors.add(curr);
+		for (const parent of reverseAdj.get(curr) ?? []) {
+			if (!ancestors.has(parent) && parent !== targetTopicId) {
+				queue.push(parent);
+			}
+		}
+	}
+
+	if (ancestors.size === 0) return [];
+	const subEdges = approvedEdges.filter(
+		(e) => ancestors.has(e.source_topic_id) && ancestors.has(e.target_topic_id),
+	);
+	return topologicalSortTopics([...ancestors], subEdges);
+}

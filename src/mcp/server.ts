@@ -15,6 +15,7 @@ import {
 	type StudyModeId,
 } from "../core/index.ts";
 import {
+	buildProbePlan,
 	commitStudyAttempt,
 	extractUnresolvedGaps,
 	getDiagnosticsReport,
@@ -144,6 +145,20 @@ const TOOL_DEFINITIONS = [
 				status: { type: "string", enum: ["approved", "rejected"] },
 			},
 			required: ["relation_id", "status"],
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "tfh_get_probe_plan",
+		description: "Build a foundational-first diagnostic probe plan over approved prerequisite ancestors of a target topic.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				topic_id: { type: "string", description: "Target topic ID to measure readiness for" },
+				include_consolidated: { type: "boolean", description: "Include already-consolidated prerequisites" },
+				max_steps: { type: "number", description: "Maximum number of probe steps (default 5)" },
+			},
+			required: ["topic_id"],
 			additionalProperties: false,
 		},
 	},
@@ -282,6 +297,13 @@ function handleToolCall(store: TutorStore, name: string, args: Record<string, un
 				throw new Error("status must be 'approved' or 'rejected'");
 			}
 			return store.updateRelationStatus(relationId, status);
+		}
+		case "tfh_get_probe_plan": {
+			const topicId = String(args.topic_id || "");
+			return buildProbePlan(store, topicId, {
+				includeConsolidated: Boolean(args.include_consolidated),
+				maxSteps: typeof args.max_steps === "number" ? args.max_steps : undefined,
+			});
 		}
 		default:
 			throw new Error(`Unknown tool: ${name}`);

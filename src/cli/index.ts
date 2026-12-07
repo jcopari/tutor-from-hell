@@ -18,8 +18,11 @@ import {
 	type StudyModeId,
 } from "../core/index.ts";
 import {
+	buildProbePlan,
 	commitStudyAttempt,
+	diagnoseProbeOutcome,
 	evaluateStudyAnswer,
+	generateProbeChallenge,
 	generateStudyChallenge,
 	getDiagnosticsReport,
 	ingestBundleIntoStore,
@@ -50,6 +53,7 @@ Usage:
   tfh goals set <domain> <target_0_to_1> [weight] [label]
   tfh roadmap [--domain <area>] [--due] [--limit <n>] [--json]
   tfh study [<topic-id>] [--mode auto|active_recall|self_explanation|interleaving|practical_transfer] [--blind] [--editor] [--delimiter <token>] [--model <name>] [--no-think]
+  tfh probe <topic-id> [--plan] [--all] [--max-steps <n>] [--model <name>] [--no-think] [--json]
   tfh stats [--topic <id>] [--json]
   tfh export-learnharness --out <dir> [--doc <id>] [--json]
   tfh import-learnharness <lh-data-dir> --domain <area> [--json]
@@ -708,6 +712,137 @@ async function main(): Promise<void> {
 			} finally {
 				reader.close();
 			}
+			return;
+		}
+
+		if (cmd === "probe") {
+			const { values, positionals } = parseArgs({
+				args: rest,
+				allowPositionals: true,
+				options: {
+					plan: { type: "boolean" },
+					all: { type: "boolean" },
+					"max-steps": { type: "string" },
+					provider: { type: "string" },
+					model: { type: "string" },
+					"no-think": { type: "boolean" },
+					json: { type: "boolean" },
+				},
+			});
+			const topicId = positionals[0];
+			if (!topicId) {
+				throw new Error("Usage: tfh probe <topic-id> [--plan] [--all] [--max-steps <n>]");
+			}
+			const maxSteps = values["max-steps"] ? Number(values["max-steps"]) : undefined;
+			const plan = buildProbePlan(store, topicId, {
+				includeConsolidated: Boolean(values.all),
+				maxSteps,
+			});
+
+			if (values.plan) {
+				if (values.json) {
+					console.log(JSON.stringify(plan, null, 2));
+				} else if (plan.steps.length === 0) {
+					console.log(
+						`No pending prerequisites to probe for '${plan.target_topic.title}' (ancestors=${plan.ancestors_total}).`,
+					);
+				} else {
+					console.log(`Diagnostic probe plan for '${plan.target_topic.title}' (${plan.steps.length} step(s)):`);
+					for (const [idx, step] of plan.steps.entries()) {
+						console.log(
+							`${idx + 1}. ${step.topic.title} (${step.topic.id}) [depth=${step.depth_from_target}] — ${step.reason}`,
+						);
+					}
+				}
+				return;
+			}
+
+			if (plan.steps.length === 0) {
+				const diag = diagnoseProbeOutcome([], plan.target_topic);
+				console.log(
+					values.json
+						? JSON.stringify({ ...diag, plan }, null, 2)
+						: `Diagnostic result: READY for '${plan.target_topic.title}' (${plan.target_topic.id})! Run: tfh study ${plan.target_topic.id}`,
+				);
+				return;
+			}
+
+			const llm = createProviderFromEnv({
+				provider: values.provider,
+				model: values.model,
+				think: values["no-think"] ? false : undefined,
+			});
+
+			const evaluatedSteps: Array<{
+				topic: (typeof plan.steps)[number]["topic"];
+				ai_outcome: "success" | "partial" | "fail";
+				ai_score: number;
+			}> = [];
+			const reader = createLineReader(stdin, stdout);
+			try {
+				for (const [idx, step] of plan.steps.entries()) {
+					console.log(
+						`\n--- Probe ${idx + 1}/${plan.steps.length}: ${step.topic.title} (prerequisite for ${plan.target_topic.title}) ---`,
+					);
+					const challenge = await generateProbeChallenge(store, llm, step.topic.id, plan.target_topic);
+					console.log(`\n${challenge.prompt}\n`);
+
+					const startedAt = Date.now();
+					const userResponse = await readMultilineAnswer(reader);
+					const durationMs = Date.now() - startedAt;
+
+					const confStr =
+						(await reader.question(
+							"Pre-feedback confidence [1=Guessing, 2=Shaky, 3=Confident, 4=Certain] (Enter to skip): ",
+						)) ?? "";
+					const parsedConf = Number(confStr.trim());
+					const confidencePre: SelfRating | null =
+						parsedConf === 1 || parsedConf === 2 || parsedConf === 3 || parsedConf === 4
+							? parsedConf
+							: null;
+
+					const evaluation = await evaluateStudyAnswer(store, llm, challenge, userResponse);
+					const autoRating: SelfRating =
+						evaluation.ai_outcome === "success" ? 3 : evaluation.ai_outcome === "partial" ? 2 : 1;
+
+					commitStudyAttempt(store, {
+						topic_id: step.topic.id,
+						mode_id: "active_recall",
+						duration_ms: durationMs,
+						confidence_pre: confidencePre,
+						self_rating: autoRating,
+						ai_outcome: evaluation.ai_outcome,
+						ai_score: evaluation.ai_score,
+						ai_feedback: evaluation.feedback,
+						missing_concepts: evaluation.missing_concepts,
+						prompt_text: challenge.prompt,
+						user_response: userResponse,
+					});
+
+					console.log(
+						`Probe outcome: ${evaluation.ai_outcome.toUpperCase()} (${Math.round(evaluation.ai_score * 100)}%) — ${evaluation.feedback}`,
+					);
+					evaluatedSteps.push({
+						topic: step.topic,
+						ai_outcome: evaluation.ai_outcome,
+						ai_score: evaluation.ai_score,
+					});
+
+					const diag = diagnoseProbeOutcome(evaluatedSteps, plan.target_topic);
+					if (diag.status === "gap_found") {
+						console.log(
+							`\nDiagnostic result: GAP FOUND at '${step.topic.title}' (${step.topic.id}). Study it first: tfh study ${step.topic.id}`,
+						);
+						return;
+					}
+				}
+			} finally {
+				reader.close();
+			}
+
+			console.log(
+				`\nDiagnostic result: READY for '${plan.target_topic.title}' (${plan.target_topic.id})! Run: tfh study ${plan.target_topic.id}`,
+			);
 			return;
 		}
 

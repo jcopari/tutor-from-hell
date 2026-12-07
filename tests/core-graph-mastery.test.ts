@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
 	canonicalizeKey,
+	collectPrerequisiteAncestors,
 	computeSkillRadar,
 	computeTopicMastery,
 	createSchedule,
@@ -661,4 +662,16 @@ test("computeTopicMastery prefers confidence_pre over post-feedback self_rating 
 		now,
 	);
 	assert.equal(mFallback.calibration_gap, -0.2);
+});
+
+test("collectPrerequisiteAncestors returns strict ancestors in foundational-first topological order", () => {
+	const edges = [
+		{ source_topic_id: "A", target_topic_id: "B", relation_type: "prerequisite_of" as const, status: "approved" as const },
+		{ source_topic_id: "B", target_topic_id: "C", relation_type: "prerequisite_of" as const, status: "approved" as const },
+		{ source_topic_id: "C", target_topic_id: "Target", relation_type: "prerequisite_of" as const, status: "approved" as const },
+		{ source_topic_id: "X", target_topic_id: "Y", relation_type: "prerequisite_of" as const, status: "approved" as const },
+		{ source_topic_id: "Z", target_topic_id: "Target", relation_type: "prerequisite_of" as const, status: "rejected" as const },
+	];
+	assert.deepEqual(collectPrerequisiteAncestors("Target", edges), ["A", "B", "C"]);
+	assert.deepEqual(collectPrerequisiteAncestors("A", edges), []);
 });
