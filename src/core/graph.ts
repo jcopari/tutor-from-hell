@@ -43,6 +43,11 @@ const UPPERCASE_ACRONYMS = new Set([
 	"posix",
 	"unix",
 	"id",
+	"ssa",
+	"ast",
+	"ir",
+	"dag",
+	"fsrs",
 ]);
 
 const MINOR_TITLE_WORDS = new Set(["in", "of", "on", "to", "for", "and", "the", "a", "an", "by", "with"]);

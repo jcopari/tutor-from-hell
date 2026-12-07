@@ -27,14 +27,20 @@ npm run tfh -- ingest ./ostep.pdf --domain operating_systems --pages 22-41 --ski
 # (Optional) Skeleton-only ingestion without LLM calls:
 npm run tfh -- ingest ./ostep-cpu-mechanisms.pdf --domain operating_systems --no-llm
 
+# (Optional) Generate a starter roadmap for ANY goal before ingesting books:
+npm run tfh -- goals plan "Master Compiler Design" --no-think
+
 # 2. See what to study next (topological prerequisites + gaps + FSRS-6 due reviews)
 npm run tfh -- roadmap
 npm run tfh -- roadmap --due
 
-# 3. Run an interactive multi-line study session (adaptive --mode auto by default; submit with '.' / 'END' / --delimiter, or --editor / '/edit')
-#    FSRS-6 scheduling is evidence-gated by AI outcome, retention tracks FSRS retrievability, and unresolved missing_concepts guide follow-up questions.
+# (Optional) Probe prerequisite readiness before tackling an advanced topic:
+npm run tfh -- probe <topic_id>
+
+# 3. Run an interactive multi-line study session (adaptive --mode auto by default; --blind hides topic/source upfront; submit with '.' / 'END' / --delimiter, or --editor / '/edit')
+#    Captures pre-feedback confidence, evidence-gates FSRS-6 scheduling, links retention to FSRS retrievability, and targets unresolved missing_concepts.
 npm run tfh -- study
-npm run tfh -- study --mode practical_transfer --editor
+npm run tfh -- study --blind --mode practical_transfer --editor
 
 # 4. Inspect Career Skill Radar, bottlenecks, mode failure rates, and calibration alerts
 npm run tfh -- stats
@@ -81,7 +87,7 @@ Register `tutor-from-hell` in your MCP client config:
 }
 ```
 
-Exposed tools: `tfh_get_radar`, `tfh_get_roadmap`, `tfh_get_due_reviews`, `tfh_list_topics`, `tfh_get_topic_context`, `tfh_record_attempt`, `tfh_get_stats`, `tfh_list_pending_links`, `tfh_review_link`.
+Exposed tools: `tfh_get_radar`, `tfh_get_roadmap`, `tfh_get_due_reviews`, `tfh_list_topics`, `tfh_get_topic_context`, `tfh_record_attempt`, `tfh_get_stats`, `tfh_list_pending_links`, `tfh_review_link`, `tfh_get_probe_plan`.
 
 ## Tests & CI
 

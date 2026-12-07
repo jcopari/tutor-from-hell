@@ -230,3 +230,43 @@ export function buildProbeQuestionMessages(params: {
 		},
 	];
 }
+
+export function buildGoalCurriculumMessages(params: {
+	objective: string;
+	domainArea?: string;
+	maxTopics: number;
+	existingTopics: ReadonlyArray<{ canonical_key: string; title: string }>;
+}): ChatMessage[] {
+	const existingBlock =
+		params.existingTopics.length > 0
+			? params.existingTopics
+					.slice(-40)
+					.map((t) => `- ${t.canonical_key} (${t.title})`)
+					.join("\n")
+			: "(none yet)";
+
+	return [
+		{
+			role: "system",
+			content:
+				"You are a universal curriculum architect designing a structured prerequisite learning roadmap for ANY field of knowledge.\n" +
+				"Rules:\n" +
+				`1. Propose at most ${params.maxTopics} high-leverage study topics ordered from foundational principles to the target objective.\n` +
+				"2. Reuse an existing canonical_key from EXISTING TOPICS whenever a concept already exists.\n" +
+				"3. title MUST be clear Title Case (never snake_case). domain_area MUST be concise snake_case.\n" +
+				"4. prerequisites MUST form an acyclic DAG: source_key must be learned before target_key.\n" +
+				"5. Suggest primary authoritative resources (textbooks, docs, papers, or exercises) per topic.\n" +
+				"6. Return valid JSON ONLY matching:\n" +
+				'{\n  "domain_area": string,\n  "domain_label": string,\n  "summary": string,\n  "topics": [{ "title": string, "canonical_key": string, "summary": string, "recommended_resources": string[] }],\n' +
+				'  "prerequisites": [{ "source_key": string, "target_key": string, "rationale": string }]\n}',
+		},
+		{
+			role: "user",
+			content:
+				`Learning Objective: ${params.objective}\n` +
+				(params.domainArea ? `Preferred domain_area: ${params.domainArea}\n` : "") +
+				`Max Topics: ${params.maxTopics}\n\n` +
+				`EXISTING TOPICS IN GRAPH:\n${existingBlock}`,
+		},
+	];
+}

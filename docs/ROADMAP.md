@@ -29,8 +29,7 @@
 2. `feat(core,cli,mcp): add adaptive study mode selection (--mode auto)`
 3. `feat(store,study): persist missing_concepts and target unresolved gaps with relevant chunks`
 
-## Slice 6 — Goal-Driven Curriculum & LearnHarness UX (Planned)
-- Pre-feedback metacognitive confidence rating before revealing AI evaluation.
-- Blind practice (`tfh study --blind`) without revealing topic title upfront.
-- DAG prerequisite diagnostic probe (`tfh probe <topic-id>`).
-- Goal-to-curriculum skeleton generator (`tfh goals plan "<objective>"`) for domain-agnostic onboarding.
+## Slice 6 — Goal-Driven Curriculum & LearnHarness UX (Done)
+1. `feat(study,mastery): capture pre-feedback confidence and add blind practice mode (--blind)`
+2. `feat(engine,cli,mcp): add DAG prerequisite diagnostic probe (tfh probe)`
+3. `feat(engine,cli): add goal-to-curriculum roadmap generator (tfh goals plan)`

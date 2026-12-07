@@ -22,6 +22,7 @@ import {
 	commitStudyAttempt,
 	diagnoseProbeOutcome,
 	evaluateStudyAnswer,
+	generateGoalCurriculum,
 	generateProbeChallenge,
 	generateStudyChallenge,
 	getDiagnosticsReport,
@@ -51,6 +52,7 @@ Usage:
   tfh graph reject-link [<relation-id>...] [--all]
   tfh goals list [--json]
   tfh goals set <domain> <target_0_to_1> [weight] [label]
+  tfh goals plan <objective> [--domain <area>] [--target <0..1>] [--weight <n>] [--max-topics <n>] [--model <name>] [--no-think] [--json]
   tfh roadmap [--domain <area>] [--due] [--limit <n>] [--json]
   tfh study [<topic-id>] [--mode auto|active_recall|self_explanation|interleaving|practical_transfer] [--blind] [--editor] [--delimiter <token>] [--model <name>] [--no-think]
   tfh probe <topic-id> [--plan] [--all] [--max-steps <n>] [--model <name>] [--no-think] [--json]
@@ -481,6 +483,55 @@ async function main(): Promise<void> {
 					label: label || domain,
 				});
 				console.log(`Saved goal ${goal.domain_area}: target=${goal.target_level}, weight=${goal.weight}`);
+				return;
+			}
+			if (sub === "plan") {
+				const { values, positionals } = parseArgs({
+					args: subRest,
+					allowPositionals: true,
+					options: {
+						domain: { type: "string" },
+						target: { type: "string" },
+						weight: { type: "string" },
+						"max-topics": { type: "string" },
+						provider: { type: "string" },
+						model: { type: "string" },
+						"no-think": { type: "boolean" },
+						json: { type: "boolean" },
+					},
+				});
+				const objective = positionals.join(" ").trim();
+				if (!objective) {
+					throw new Error("Usage: tfh goals plan <objective> [--domain <area>] [--max-topics <n>]");
+				}
+				const llm = createProviderFromEnv({
+					provider: values.provider,
+					model: values.model,
+					think: values["no-think"] ? false : undefined,
+				});
+				const report = await generateGoalCurriculum(store, llm, {
+					objective,
+					domainArea: values.domain,
+					targetLevel: values.target ? Number(values.target) : undefined,
+					weight: values.weight ? Number(values.weight) : undefined,
+					maxTopics: values["max-topics"] ? Number(values["max-topics"]) : undefined,
+				});
+				if (values.json) {
+					console.log(JSON.stringify(report, null, 2));
+				} else {
+					console.log(`Planned goal curriculum '${report.domain_label}' (${report.domain_area}):`);
+					if (report.summary) console.log(`  ${report.summary}`);
+					console.log(
+						`  Topics: +${report.topics_created} created, ${report.topics_reused} reused | Prerequisites: ${report.relations_created} (cycles rejected: ${report.cycles_rejected})`,
+					);
+					if (report.recommended_resources.length > 0) {
+						console.log("  Suggested resources:");
+						for (const res of report.recommended_resources) {
+							console.log(`    - ${res}`);
+						}
+					}
+					console.log(`  Next: npm run tfh -- roadmap --domain ${report.domain_area}`);
+				}
 				return;
 			}
 			throw new Error(`Unknown goals subcommand: ${sub ?? "(none)"}`);

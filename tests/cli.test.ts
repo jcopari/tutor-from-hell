@@ -61,6 +61,7 @@ test("CLI integration: init, goals, ingest --no-llm, graph review/approve/reject
 		assert.match(helpRes.stdout, /--blind/);
 		assert.match(helpRes.stdout, /--mode auto\|/);
 		assert.match(helpRes.stdout, /tfh probe/);
+		assert.match(helpRes.stdout, /tfh goals plan/);
 
 		const initRes = await runCli(["init"], dbPath);
 		assert.equal(initRes.code, 0);
@@ -623,6 +624,89 @@ test("CLI probe: inspects prerequisite plan (--plan) and runs interactive diagno
 			assert.equal(attemptsA[0]!.confidence_pre, 3);
 		} finally {
 			checkStore.close();
+		}
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("CLI goals plan: generates a domain curriculum DAG from an objective against mock LLM", async () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-goals-plan-cli-"));
+	const dbPath = path.join(tmpDir, "goals-plan.db");
+
+	const server = http.createServer(async (_req, res) => {
+		const content = JSON.stringify({
+			domain_area: "quant_finance",
+			domain_label: "Quantitative Finance",
+			summary: "From linear algebra & stochastic calculus to option pricing.",
+			topics: [
+				{
+					title: "Linear Algebra Foundations",
+					canonical_key: "linear-algebra-foundations",
+					summary: "Eigenvalues, covariance matrices, and Cholesky decomposition.",
+					recommended_resources: ["Strang - Introduction to Linear Algebra"],
+				},
+				{
+					title: "Options Pricing Models",
+					canonical_key: "options-pricing-models",
+					summary: "Black-Scholes PDE and risk-neutral valuation.",
+					recommended_resources: ["Shreve - Stochastic Calculus for Finance II"],
+				},
+			],
+			prerequisites: [
+				{
+					source_key: "linear-algebra-foundations",
+					target_key: "options-pricing-models",
+					rationale: "Portfolio variance & correlated Brownian motions depend on linear algebra.",
+				},
+			],
+		});
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+	const addr = server.address() as { port: number };
+
+	try {
+		const origBase = process.env.TFH_API_BASE;
+		process.env.TFH_API_BASE = `http://127.0.0.1:${addr.port}/v1`;
+		try {
+			const planRes = await runCli(
+				[
+					"goals",
+					"plan",
+					"Understand Quantitative Finance",
+					"--domain",
+					"quant_finance",
+					"--provider",
+					"openai-compat",
+					"--model",
+					"mock-m",
+					"--json",
+				],
+				dbPath,
+			);
+			assert.equal(planRes.code, 0, planRes.stderr);
+			const planJson = JSON.parse(planRes.stdout) as {
+				domain_area: string;
+				topics_created: number;
+				relations_created: number;
+			};
+			assert.equal(planJson.domain_area, "quant_finance");
+			assert.equal(planJson.topics_created, 2);
+			assert.equal(planJson.relations_created, 1);
+
+			const roadmapRes = await runCli(["roadmap", "--domain", "quant_finance", "--json"], dbPath);
+			assert.equal(roadmapRes.code, 0, roadmapRes.stderr);
+			const roadmapJson = JSON.parse(roadmapRes.stdout) as {
+				recommendations: Array<{ topic: { title: string }; unlocked: boolean }>;
+			};
+			assert.equal(roadmapJson.recommendations[0]!.topic.title, "Linear Algebra Foundations");
+			assert.equal(roadmapJson.recommendations[0]!.unlocked, true);
+		} finally {
+			if (origBase === undefined) delete process.env.TFH_API_BASE;
+			else process.env.TFH_API_BASE = origBase;
 		}
 	} finally {
 		await new Promise<void>((resolve) => server.close(() => resolve()));
