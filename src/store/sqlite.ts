@@ -175,12 +175,18 @@ export class TutorStore {
 				ai_outcome TEXT,
 				ai_score REAL,
 				ai_feedback TEXT,
+				missing_concepts_json TEXT NOT NULL DEFAULT '[]',
 				prompt_text TEXT,
 				user_response TEXT,
 				notes TEXT
 			);
 			CREATE INDEX IF NOT EXISTS idx_attempts_topic_time ON attempts(topic_id, timestamp);
 		`);
+
+		const attemptCols = this.db.prepare("PRAGMA table_info(attempts)").all() as SqlRow[];
+		if (!attemptCols.some((c) => asString(c.name) === "missing_concepts_json")) {
+			this.db.exec("ALTER TABLE attempts ADD COLUMN missing_concepts_json TEXT NOT NULL DEFAULT '[]';");
+		}
 
 		const insertMode = this.db.prepare(
 			"INSERT OR IGNORE INTO study_modes (id, name, prompt_goal) VALUES (?, ?, ?)",
@@ -675,20 +681,22 @@ export class TutorStore {
 		ai_outcome?: AiOutcome | null;
 		ai_score?: number | null;
 		ai_feedback?: string | null;
+		missing_concepts?: ReadonlyArray<string>;
 		prompt_text?: string | null;
 		user_response?: string | null;
 		notes?: string | null;
 	}): { attempt: Attempt; mastery: TopicMastery } {
 		const id = input.id || `att_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
 		const timestamp = input.timestamp || new Date().toISOString();
+		const missingConcepts = (input.missing_concepts ?? []).map((s) => s.trim()).filter(Boolean);
 
 		return this.runInTransaction(() => {
 			this.db
 				.prepare(
 					`INSERT INTO attempts (
 						id, topic_id, mode_id, timestamp, duration_ms, self_rating,
-						ai_outcome, ai_score, ai_feedback, prompt_text, user_response, notes
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+						ai_outcome, ai_score, ai_feedback, missing_concepts_json, prompt_text, user_response, notes
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				)
 				.run(
 					id,
@@ -700,6 +708,7 @@ export class TutorStore {
 					input.ai_outcome ?? null,
 					input.ai_score ?? null,
 					input.ai_feedback ?? null,
+					JSON.stringify(missingConcepts),
 					input.prompt_text ?? null,
 					input.user_response ?? null,
 					input.notes ?? null,
@@ -750,6 +759,7 @@ export class TutorStore {
 			ai_outcome: asNullableString(row.ai_outcome) as AiOutcome | null,
 			ai_score: asNullableNumber(row.ai_score),
 			ai_feedback: asNullableString(row.ai_feedback),
+			missing_concepts: parseJsonArray<string>(row.missing_concepts_json, []),
 			prompt_text: asNullableString(row.prompt_text),
 			user_response: asNullableString(row.user_response),
 			notes: asNullableString(row.notes),

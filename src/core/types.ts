@@ -120,6 +120,7 @@ export interface Attempt {
 	ai_outcome: AiOutcome | null;
 	ai_score: number | null;
 	ai_feedback: string | null;
+	missing_concepts?: string[];
 	prompt_text: string | null;
 	user_response: string | null;
 	notes: string | null;

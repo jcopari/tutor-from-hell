@@ -8,11 +8,13 @@ import { promisify } from "node:util";
 import {
 	commitStudyAttempt,
 	evaluateStudyAnswer,
+	extractUnresolvedGaps,
 	generateStudyChallenge,
 	getDiagnosticsReport,
 	ingestBundleIntoStore,
 	resolveExtractorDir,
 	runPythonExtractor,
+	selectRelevantChunks,
 	suggestCrossBookLinks,
 	suggestCrossBookLinksDeterministic,
 } from "../src/engine/index.ts";
@@ -705,6 +707,100 @@ test("Multi-book OSTEP <-> CSAPP: deterministic cross-linking, curation, and int
 		assert.match(challenge.prompt, /OSTEP.*CSAPP/);
 		const promptUserMsg = llm.calls[0]!.messages[1]!.content;
 		assert.match(promptUserMsg, /Virtual Memory/);
+	} finally {
+		store.close();
+	}
+});
+
+test("Gap-targeted study: persists missing_concepts, prioritizes gap-relevant chunks, and clears gaps after mastery", async () => {
+	const store = new TutorStore(":memory:");
+	try {
+		const bundle = {
+			schema_version: 1,
+			document: {
+				id: "doc_gaps",
+				title: "OSTEP Paging",
+				file_path: "/tmp/gaps.md",
+				checksum: "gaps1",
+				domain_area: "operating_systems",
+				total_pages: 5,
+				extracted_at: "2026-12-06T12:00:00Z",
+				warnings: [],
+			},
+			toc: [],
+			chunks: [
+				{ id: "c0", chunk_index: 0, section_ref: "Sec 1", heading_path: ["Sec 1"], page_start: 1, page_end: 1, content: "Basic paging overview.", char_count: 22, token_estimate: 6 },
+				{ id: "c1", chunk_index: 1, section_ref: "Sec 2", heading_path: ["Sec 2"], page_start: 2, page_end: 2, content: "Address space layout and VPN bits.", char_count: 34, token_estimate: 9 },
+				{ id: "c2", chunk_index: 2, section_ref: "Sec 3", heading_path: ["Sec 3"], page_start: 3, page_end: 3, content: "Valid and protection bits in PTE.", char_count: 33, token_estimate: 9 },
+				{ id: "c3", chunk_index: 3, section_ref: "Sec 4", heading_path: ["Sec 4"], page_start: 4, page_end: 4, content: "On multiprocessors, TLB shootdown uses IPI interrupts to flush stale entries.", char_count: 77, token_estimate: 16 },
+				{ id: "c4", chunk_index: 4, section_ref: "Sec 5", heading_path: ["Sec 5"], page_start: 5, page_end: 5, content: "ASID tags in hardware TLBs.", char_count: 27, token_estimate: 7 },
+			],
+		};
+		await ingestBundleIntoStore(store, bundle, undefined, { useLlm: false });
+		const topic = store.upsertTopic({
+			id: "top_tlb_gaps",
+			title: "TLB Multiprocessor Consistency",
+			summary: "Keeping TLBs consistent across cores.",
+			document_id: "doc_gaps",
+		});
+		for (const cid of ["c0", "c1", "c2", "c3", "c4"]) {
+			store.linkTopicChunk(topic.id, cid, 1.0);
+		}
+
+		// Prioritized chunk selection puts chunk c3 into top 3 when TLB shootdown / IPI is an unresolved gap
+		const linkedChunks = store.getChunksForTopic(topic.id);
+		const selected = selectRelevantChunks(linkedChunks, ["TLB shootdown via IPI"], 3);
+		assert.equal(selected.length, 3);
+		assert.ok(selected.some((c) => c.id === "c3"));
+
+		// Unresolved gap extraction accumulates and clears on strong success with empty missing_concepts
+		commitStudyAttempt(store, {
+			topic_id: topic.id,
+			mode_id: "active_recall",
+			duration_ms: 10_000,
+			self_rating: 2,
+			ai_outcome: "partial",
+			ai_score: 0.5,
+			missing_concepts: ["TLB shootdown via IPI", "Stale cache flush"],
+		});
+		commitStudyAttempt(store, {
+			topic_id: topic.id,
+			mode_id: "self_explanation",
+			duration_ms: 9_000,
+			self_rating: 2,
+			ai_outcome: "partial",
+			ai_score: 0.6,
+			missing_concepts: ["tlb shootdown via ipi"],
+		});
+		assert.deepEqual(extractUnresolvedGaps(store.listAttempts({ topicId: topic.id })), [
+			"Stale cache flush",
+			"tlb shootdown via ipi",
+		]);
+
+		const llm = new FakeLlmProvider({
+			responses: [
+				JSON.stringify({
+					prompt: "How does the OS perform a TLB shootdown across cores using an IPI?",
+					expected_points: ["IPI broadcast", "Invalidate stale TLB entries"],
+				}),
+			],
+		});
+		await generateStudyChallenge(store, llm, topic.id, "self_explanation");
+		const sentUserMsg = llm.calls[0]!.messages[1]!.content;
+		assert.match(sentUserMsg, /Unresolved Missing Concepts to Target:/);
+		assert.match(sentUserMsg, /tlb shootdown via ipi/i);
+		assert.match(sentUserMsg, /IPI interrupts to flush stale entries/);
+
+		commitStudyAttempt(store, {
+			topic_id: topic.id,
+			mode_id: "practical_transfer",
+			duration_ms: 8_000,
+			self_rating: 4,
+			ai_outcome: "success",
+			ai_score: 0.92,
+			missing_concepts: [],
+		});
+		assert.deepEqual(extractUnresolvedGaps(store.listAttempts({ topicId: topic.id })), []);
 	} finally {
 		store.close();
 	}

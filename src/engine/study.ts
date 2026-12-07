@@ -1,11 +1,12 @@
-import type {
-	AiOutcome,
-	Attempt,
-	Chunk,
-	SelfRating,
-	StudyModeId,
-	Topic,
-	TopicMastery,
+import {
+	canonicalizeKey,
+	type AiOutcome,
+	type Attempt,
+	type Chunk,
+	type SelfRating,
+	type StudyModeId,
+	type Topic,
+	type TopicMastery,
 } from "../core/index.ts";
 import type { LlmProvider } from "../llm/index.ts";
 import type { TutorStore } from "../store/sqlite.ts";
@@ -62,6 +63,68 @@ function gatherChunksAndNeighbors(store: TutorStore, topicId: string): {
 	return { chunks, neighbors };
 }
 
+/**
+ * Derive unresolved missing concepts across attempt history.
+ * A strong success (>= 0.85 with no new missing_concepts) clears older unresolved gaps.
+ */
+export function extractUnresolvedGaps(
+	attempts: ReadonlyArray<Attempt>,
+	maxGaps: number = 6,
+): string[] {
+	const sorted = [...attempts].sort(
+		(a, b) => a.timestamp.localeCompare(b.timestamp) || a.id.localeCompare(b.id),
+	);
+	const active = new Map<string, string>();
+	for (const att of sorted) {
+		const gaps = (att.missing_concepts ?? []).map((s) => s.trim()).filter(Boolean);
+		if (gaps.length === 0 && att.ai_outcome === "success" && (att.ai_score ?? 0) >= 0.85) {
+			active.clear();
+			continue;
+		}
+		for (const g of gaps) {
+			const key = g.toLowerCase();
+			active.delete(key);
+			active.set(key, g);
+		}
+	}
+	return [...active.values()].slice(-maxGaps);
+}
+
+/**
+ * Promote textbook chunks whose text or section heading matches unresolved gaps.
+ */
+export function selectRelevantChunks(
+	chunks: ReadonlyArray<Chunk>,
+	unresolvedGaps: ReadonlyArray<string>,
+	limit: number = 3,
+): Chunk[] {
+	if (chunks.length <= limit || unresolvedGaps.length === 0) {
+		return chunks.slice(0, limit);
+	}
+	const gapTokens = new Set<string>();
+	for (const gap of unresolvedGaps) {
+		for (const tok of canonicalizeKey(gap).split("-")) {
+			if (tok.length >= 3) gapTokens.add(tok);
+		}
+	}
+	if (gapTokens.size === 0) {
+		return chunks.slice(0, limit);
+	}
+
+	return chunks
+		.map((chunk, idx) => {
+			const haystack = `${chunk.section_ref} ${chunk.content}`.toLowerCase();
+			let score = 0;
+			for (const tok of gapTokens) {
+				if (haystack.includes(tok)) score++;
+			}
+			return { chunk, idx, score };
+		})
+		.sort((a, b) => b.score - a.score || a.idx - b.idx)
+		.slice(0, limit)
+		.map((entry) => entry.chunk);
+}
+
 export async function generateStudyChallenge(
 	store: TutorStore,
 	llm: LlmProvider,
@@ -75,14 +138,17 @@ export async function generateStudyChallenge(
 
 	const { chunks, neighbors } = gatherChunksAndNeighbors(store, topicId);
 	const recentAttempts = store.listAttempts({ topicId });
+	const unresolvedGaps = extractUnresolvedGaps(recentAttempts);
+	const prioritizedChunks = selectRelevantChunks(chunks, unresolvedGaps, 3);
 
 	const raw = await llm.chatJson<RawChallengePayload>(
 		buildStudyChallengeMessages({
 			topic,
 			modeId,
-			chunks,
+			chunks: prioritizedChunks,
 			neighbors,
 			recentAttempts,
+			unresolvedGaps,
 		}),
 	);
 
@@ -156,6 +222,7 @@ export function commitStudyAttempt(
 		ai_outcome?: AiOutcome | null;
 		ai_score?: number | null;
 		ai_feedback?: string | null;
+		missing_concepts?: ReadonlyArray<string>;
 		prompt_text?: string | null;
 		user_response?: string | null;
 		notes?: string | null;

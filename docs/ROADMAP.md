@@ -23,3 +23,14 @@
 1. `feat(llm,cli): add --no-think reasoning control for Ollama batch ingestion`
 2. `feat(graph,cli,mcp): add multi-book cross-link curation and OSTEP-CSAPP workflow`
 3. `feat(cli): add multi-line answer input and $EDITOR support in tfh study`
+
+## Slice 5 — Learning Algorithm Hardening (Done)
+1. `feat(fsrs,mastery): gate FSRS scheduling by AI evidence and link retention to FSRS retrievability`
+2. `feat(core,cli,mcp): add adaptive study mode selection (--mode auto)`
+3. `feat(store,study): persist missing_concepts and target unresolved gaps with relevant chunks`
+
+## Slice 6 — Goal-Driven Curriculum & LearnHarness UX (Planned)
+- Pre-feedback metacognitive confidence rating before revealing AI evaluation.
+- Blind practice (`tfh study --blind`) without revealing topic title upfront.
+- DAG prerequisite diagnostic probe (`tfh probe <topic-id>`).
+- Goal-to-curriculum skeleton generator (`tfh goals plan "<objective>"`) for domain-agnostic onboarding.

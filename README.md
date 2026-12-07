@@ -31,8 +31,9 @@ npm run tfh -- ingest ./ostep-cpu-mechanisms.pdf --domain operating_systems --no
 npm run tfh -- roadmap
 npm run tfh -- roadmap --due
 
-# 3. Run an interactive multi-line study session (submit with '.' / 'END' / --delimiter, or use --editor / '/edit')
-npm run tfh -- study --mode self_explanation
+# 3. Run an interactive multi-line study session (adaptive --mode auto by default; submit with '.' / 'END' / --delimiter, or --editor / '/edit')
+#    FSRS-6 scheduling is evidence-gated by AI outcome, retention tracks FSRS retrievability, and unresolved missing_concepts guide follow-up questions.
+npm run tfh -- study
 npm run tfh -- study --mode practical_transfer --editor
 
 # 4. Inspect Career Skill Radar, bottlenecks, mode failure rates, and calibration alerts

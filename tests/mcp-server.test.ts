@@ -216,8 +216,9 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 				mode_id: "practical_transfer",
 				duration_ms: 9500,
 				self_rating: 3,
-				ai_outcome: "success",
-				ai_score: 0.85,
+				ai_outcome: "partial",
+				ai_score: 0.7,
+				missing_concepts: ["TLB shootdown"],
 				notes: "Implemented 2-level page walk simulation",
 			},
 		});
@@ -225,6 +226,15 @@ test("MCP stdio server responds to initialize, ping, tools/list, all tool calls,
 			(recordRes.result as { content: Array<{ text: string }> }).content[0]!.text,
 		) as { mastery: { attempt_count: number } };
 		assert.equal(recordParsed.mastery.attempt_count, 1);
+
+		const pagingCtxRes = await rpc(18, "tools/call", {
+			name: "tfh_get_topic_context",
+			arguments: { topic_id: "top_ostep_paging" },
+		});
+		const pagingCtx = JSON.parse(
+			(pagingCtxRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+		) as { unresolved_gaps: string[] };
+		assert.deepEqual(pagingCtx.unresolved_gaps, ["TLB shootdown"]);
 
 		const statsRes = await rpc(9, "tools/call", { name: "tfh_get_stats", arguments: {} });
 		const statsParsed = JSON.parse(

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { exportForLearnHarness, importLearnHarnessGraph } from "../src/bridge/learnharness.ts";
 import { TutorStore } from "../src/store/sqlite.ts";
@@ -55,7 +56,14 @@ test("TutorStore schema, cycle guard, relation approval, and attempt aggregation
 			ai_outcome: "partial",
 			ai_score: 0.65,
 			ai_feedback: "Good intuition, missed kernel stack detail.",
+			missing_concepts: ["Privilege ring switch", "Trap table boot init"],
 		});
+
+		const savedAttempts = store.listAttempts({ topicId: t1.id });
+		assert.deepEqual(savedAttempts[0]!.missing_concepts, [
+			"Privilege ring switch",
+			"Trap table boot init",
+		]);
 
 		assert.equal(mastery.attempt_count, 1);
 		assert.equal(store.getTopic(t1.id)?.status, "in_progress");
@@ -140,5 +148,71 @@ test("LearnHarness export and read-only JSONL import roundtrip", () => {
 		}
 	} finally {
 		rmSync(tmpRoot, { recursive: true, force: true });
+	}
+});
+
+test("TutorStore idempotently migrates legacy attempts table missing missing_concepts_json column", () => {
+	const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tfh-migrate-"));
+	const dbPath = path.join(tmpDir, "legacy.db");
+
+	try {
+		const rawDb = new DatabaseSync(dbPath);
+		rawDb.exec(`
+			CREATE TABLE topics (
+				id TEXT PRIMARY KEY,
+				title TEXT NOT NULL,
+				canonical_key TEXT NOT NULL,
+				summary TEXT NOT NULL DEFAULT '',
+				document_id TEXT,
+				section_ref TEXT,
+				status TEXT NOT NULL DEFAULT 'not_started',
+				created_at TEXT NOT NULL
+			);
+			CREATE TABLE study_modes (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				prompt_goal TEXT NOT NULL
+			);
+			CREATE TABLE attempts (
+				id TEXT PRIMARY KEY,
+				topic_id TEXT NOT NULL,
+				mode_id TEXT NOT NULL,
+				timestamp TEXT NOT NULL,
+				duration_ms INTEGER NOT NULL,
+				self_rating INTEGER NOT NULL,
+				ai_outcome TEXT,
+				ai_score REAL,
+				ai_feedback TEXT,
+				prompt_text TEXT,
+				user_response TEXT,
+				notes TEXT
+			);
+			INSERT INTO topics (id, title, canonical_key, created_at) VALUES ('t_legacy', 'Legacy Topic', 'legacy-topic', '2026-12-01T00:00:00Z');
+			INSERT INTO study_modes (id, name, prompt_goal) VALUES ('active_recall', 'Active Recall', 'Recall');
+			INSERT INTO attempts (id, topic_id, mode_id, timestamp, duration_ms, self_rating) VALUES ('a_legacy', 't_legacy', 'active_recall', '2026-12-02T00:00:00Z', 5000, 3);
+		`);
+		rawDb.close();
+
+		const store = new TutorStore(dbPath);
+		try {
+			const attempts = store.listAttempts({ topicId: "t_legacy" });
+			assert.equal(attempts.length, 1);
+			assert.deepEqual(attempts[0]!.missing_concepts, []);
+
+			store.recordAttempt({
+				topic_id: "t_legacy",
+				mode_id: "active_recall",
+				duration_ms: 4000,
+				self_rating: 2,
+				missing_concepts: ["Kernel stack frame"],
+			});
+			const after = store.listAttempts({ topicId: "t_legacy" });
+			assert.equal(after.length, 2);
+			assert.deepEqual(after[1]!.missing_concepts, ["Kernel stack frame"]);
+		} finally {
+			store.close();
+		}
+	} finally {
+		rmSync(tmpDir, { recursive: true, force: true });
 	}
 });

@@ -656,6 +656,7 @@ async function main(): Promise<void> {
 					ai_outcome: evaluation.ai_outcome,
 					ai_score: evaluation.ai_score,
 					ai_feedback: evaluation.feedback,
+					missing_concepts: evaluation.missing_concepts,
 					prompt_text: challenge.prompt,
 					user_response: userResponse,
 					notes: notes.trim() || null,

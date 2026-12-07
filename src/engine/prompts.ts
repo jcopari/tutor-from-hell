@@ -99,6 +99,7 @@ export function buildStudyChallengeMessages(params: {
 	chunks: ReadonlyArray<Chunk>;
 	neighbors: ReadonlyArray<{ title: string; relation_type: string; summary: string }>;
 	recentAttempts: ReadonlyArray<Attempt>;
+	unresolvedGaps?: ReadonlyArray<string>;
 }): ChatMessage[] {
 	const chunkBlock =
 		params.chunks.length > 0
@@ -124,13 +125,18 @@ export function buildStudyChallengeMessages(params: {
 					.join("\n")
 			: "(no prior attempts)";
 
+	const gapBlock =
+		params.unresolvedGaps && params.unresolvedGaps.length > 0
+			? `Unresolved Missing Concepts to Target:\n${params.unresolvedGaps.map((g) => `- ${g}`).join("\n")}\n\n`
+			: "";
+
 	return [
 		{
 			role: "system",
 			content:
 				"You are a rigorous technical tutor grounded in primary textbook evidence.\n" +
 				`${MODE_INSTRUCTIONS[params.modeId]}\n` +
-				"Do NOT reveal the answer in the prompt. Target prior mistakes if any exist.\n" +
+				"Do NOT reveal the answer in the prompt. Prioritize probing any Unresolved Missing Concepts listed below instead of repeating already-mastered basics.\n" +
 				"Return valid JSON ONLY matching:\n" +
 				'{\n  "prompt": string,\n  "expected_points": string[]\n}',
 		},
@@ -139,6 +145,7 @@ export function buildStudyChallengeMessages(params: {
 			content:
 				`Target Topic: ${params.topic.title}\n` +
 				`Summary: ${params.topic.summary || "(none)"}\n\n` +
+				gapBlock +
 				`Related Graph Neighbors:\n${neighborBlock}\n\n` +
 				`Recent Learner History:\n${historyBlock}\n\n` +
 				`Source Textbook Evidence:\n${chunkBlock}`,

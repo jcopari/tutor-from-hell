@@ -14,7 +14,12 @@ import {
 	type SelfRating,
 	type StudyModeId,
 } from "../core/index.ts";
-import { commitStudyAttempt, getDiagnosticsReport, listEnrichedRelations } from "../engine/index.ts";
+import {
+	commitStudyAttempt,
+	extractUnresolvedGaps,
+	getDiagnosticsReport,
+	listEnrichedRelations,
+} from "../engine/index.ts";
 import { defaultDbPath, TutorStore } from "../store/sqlite.ts";
 
 interface JsonRpcRequest {
@@ -86,6 +91,7 @@ const TOOL_DEFINITIONS = [
 				ai_outcome: { type: "string", enum: ["success", "partial", "fail"] },
 				ai_score: { type: "number", minimum: 0, maximum: 1 },
 				ai_feedback: { type: "string" },
+				missing_concepts: { type: "array", items: { type: "string" } },
 				prompt_text: { type: "string" },
 				user_response: { type: "string" },
 				notes: { type: "string" },
@@ -201,10 +207,14 @@ function handleToolCall(store: TutorStore, name: string, args: Record<string, un
 				fsrs,
 				recommended_mode: modeRec.mode_id,
 				recommended_mode_reason: modeRec.reason,
+				unresolved_gaps: extractUnresolvedGaps(topicAttempts),
 				recent_attempts: topicAttempts.slice(-10),
 			};
 		}
 		case "tfh_record_attempt": {
+			const missingConcepts = Array.isArray(args.missing_concepts)
+				? args.missing_concepts.filter((x): x is string => typeof x === "string")
+				: undefined;
 			const res = commitStudyAttempt(store, {
 				topic_id: String(args.topic_id),
 				mode_id: String(args.mode_id) as StudyModeId,
@@ -213,6 +223,7 @@ function handleToolCall(store: TutorStore, name: string, args: Record<string, un
 				ai_outcome: typeof args.ai_outcome === "string" ? (args.ai_outcome as AiOutcome) : null,
 				ai_score: typeof args.ai_score === "number" ? args.ai_score : null,
 				ai_feedback: typeof args.ai_feedback === "string" ? args.ai_feedback : null,
+				missing_concepts: missingConcepts,
 				prompt_text: typeof args.prompt_text === "string" ? args.prompt_text : null,
 				user_response: typeof args.user_response === "string" ? args.user_response : null,
 				notes: typeof args.notes === "string" ? args.notes : null,
