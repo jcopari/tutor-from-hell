@@ -162,6 +162,7 @@ export interface TopicFsrsSummary {
 	lapses: number;
 	stability: number;
 	difficulty: number;
+	retrievability: number;
 }
 
 export interface RoadmapRecommendation {

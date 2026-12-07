@@ -1,3 +1,4 @@
+import { computeRetrievability, replayScheduleFromAttempts } from "./fsrs.ts";
 import type { Attempt, SelfRating, TopicMastery, TopicStatus } from "./types.ts";
 
 /**
@@ -87,10 +88,14 @@ export function computeTopicMastery(
 		? Math.max(0, (now.getTime() - lastTimeMs) / (1000 * 60 * 60 * 24))
 		: 0;
 
-	// Retention rewards multi-day spaced consolidation and decays gently after inactivity.
+	// Retention rewards multi-day spaced consolidation and decays according to FSRS-6 retrievability.
 	const baseAccuracy = recencyWeightedMean(sorted);
 	const spacingFactor = Math.min(1, 0.45 + 0.275 * (distinctDays - 1));
-	const decayFactor = Math.exp(-elapsedDays / 21);
+	const schedule = replayScheduleFromAttempts(sorted);
+	const decayFactor =
+		schedule && schedule.stability > 0
+			? computeRetrievability(schedule, now.getTime())
+			: Math.exp(-elapsedDays / 21);
 	const retentionScore = clamp01(baseAccuracy * spacingFactor * decayFactor);
 
 	// Overall score: only hits >= 0.75 when comprehension, retention, and/or transfer are genuinely exercised.

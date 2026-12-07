@@ -608,6 +608,11 @@ async function main(): Promise<void> {
 				const nowMs = Date.now();
 				const currentSched = store.getAllSchedules().get(challenge.topic.id) ?? createSchedule(nowMs);
 				const intervals = preview(currentSched, nowMs);
+				if (evaluation.ai_outcome === "fail" || evaluation.ai_outcome === "partial") {
+					console.log(
+						`Note: AI outcome '${evaluation.ai_outcome}' caps FSRS scheduling at ${evaluation.ai_outcome === "fail" ? "1 (Again)" : "2 (Hard)"} regardless of self-rating.`,
+					);
+				}
 				const ratingStr =
 					(await reader.question(
 						`\nSelf-rating [1=Again (${formatInterval(intervals[1], nowMs)}), 2=Hard (${formatInterval(intervals[2], nowMs)}), 3=Good (${formatInterval(intervals[3], nowMs)}), 4=Easy (${formatInterval(intervals[4], nowMs)})]: `,

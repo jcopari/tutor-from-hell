@@ -11,6 +11,8 @@ import {
 	normalizeTopicTitle,
 	rate,
 	recommendNextTopics,
+	replayScheduleFromAttempts,
+	summarizeFsrsSchedule,
 	topologicalSortTopics,
 	wouldCreatePrerequisiteCycle,
 	type Attempt,
@@ -434,4 +436,79 @@ test("findCrossBookCandidates ranks exact and partial concept overlaps across tw
 		candidates.some((c) => c.source_topic_id === "a_root" || c.target_topic_id === "b_root"),
 		false,
 	);
+});
+
+test("computeTopicMastery links retention_score to FSRS stability instead of fixed 21-day decay", () => {
+	const now = new Date("2026-12-10T12:00:00Z");
+
+	const fragileAttempts: Attempt[] = [
+		{
+			id: "frag1",
+			topic_id: "t_fragile",
+			mode_id: "active_recall",
+			timestamp: "2026-12-03T12:00:00Z",
+			duration_ms: 15_000,
+			self_rating: 3,
+			ai_outcome: "fail",
+			ai_score: 0.3,
+			ai_feedback: null,
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+	];
+
+	const stableAttempts: Attempt[] = [
+		{
+			id: "stab1",
+			topic_id: "t_stable",
+			mode_id: "active_recall",
+			timestamp: "2026-11-15T12:00:00Z",
+			duration_ms: 15_000,
+			self_rating: 4,
+			ai_outcome: "success",
+			ai_score: 0.9,
+			ai_feedback: null,
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+		{
+			id: "stab2",
+			topic_id: "t_stable",
+			mode_id: "self_explanation",
+			timestamp: "2026-11-24T12:00:00Z",
+			duration_ms: 15_000,
+			self_rating: 4,
+			ai_outcome: "success",
+			ai_score: 0.9,
+			ai_feedback: null,
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+		{
+			id: "stab3",
+			topic_id: "t_stable",
+			mode_id: "practical_transfer",
+			timestamp: "2026-12-03T12:00:00Z",
+			duration_ms: 15_000,
+			self_rating: 4,
+			ai_outcome: "success",
+			ai_score: 0.9,
+			ai_feedback: null,
+			prompt_text: null,
+			user_response: null,
+			notes: null,
+		},
+	];
+
+	const mFragile = computeTopicMastery("t_fragile", fragileAttempts, now);
+	const mStable = computeTopicMastery("t_stable", stableAttempts, now);
+	assert.ok(mStable.retention_score > mFragile.retention_score + 0.3);
+
+	const sched = replayScheduleFromAttempts(stableAttempts)!;
+	const summary = summarizeFsrsSchedule(sched, now);
+	assert.ok(typeof summary.retrievability === "number");
+	assert.ok(summary.retrievability >= 0 && summary.retrievability <= 1);
 });

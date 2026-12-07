@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+	computeRetrievability,
 	createSchedule,
+	effectiveFsrsRating,
+	forgettingCurve,
 	formatInterval,
 	isDue,
 	preview,
@@ -175,4 +178,59 @@ test("invalid ratings or settings throw RangeError", () => {
 	assert.throws(() => rate(s, 5 as unknown as 4, 1_000_000), RangeError);
 	assert.throws(() => rate(s, 3, 1_000_000, { retention: 0 }), RangeError);
 	assert.throws(() => rate(s, 3, 1_000_000, { learningSteps: [-1] }), RangeError);
+});
+
+test("effectiveFsrsRating caps overconfident self_rating by AI evidence and keeps learning state on fail", () => {
+	assert.equal(
+		effectiveFsrsRating({ self_rating: 4, ai_outcome: "fail", ai_score: 0.2 }),
+		1,
+	);
+	assert.equal(
+		effectiveFsrsRating({ self_rating: 4, ai_outcome: "partial", ai_score: 0.55 }),
+		2,
+	);
+	assert.equal(
+		effectiveFsrsRating({ self_rating: 2, ai_outcome: "success", ai_score: 0.9 }),
+		2,
+	);
+	assert.equal(
+		effectiveFsrsRating({ self_rating: 4, ai_outcome: null, ai_score: 0.25 }),
+		1,
+	);
+	assert.equal(
+		effectiveFsrsRating({ self_rating: 3, ai_outcome: null, ai_score: 0.55 }),
+		2,
+	);
+	assert.equal(
+		effectiveFsrsRating({ self_rating: 4, ai_outcome: null, ai_score: null }),
+		4,
+	);
+
+	const overconfidentFail: Attempt = {
+		id: "af1",
+		topic_id: "top_oc",
+		mode_id: "active_recall",
+		timestamp: "2026-12-06T12:00:00.000Z",
+		duration_ms: 8000,
+		self_rating: 4,
+		ai_outcome: "fail",
+		ai_score: 0.2,
+		ai_feedback: "Wrong mechanism",
+		prompt_text: null,
+		user_response: null,
+		notes: null,
+	};
+	const replayed = replayScheduleFromAttempts([overconfidentFail])!;
+	assert.equal(replayed.state, 1);
+	assert.equal(replayed.scheduled_days, 0);
+});
+
+test("forgettingCurve and computeRetrievability model power-law memory decay by stability", () => {
+	assert.equal(forgettingCurve(0, 10), 1);
+	const atStability = forgettingCurve(10, 10);
+	assert.ok(Math.abs(atStability - 0.9) < 0.01);
+	assert.ok(forgettingCurve(7, 30) > forgettingCurve(7, 1));
+
+	const t0 = Date.UTC(2026, 11, 1, 10, 0, 0);
+	assert.equal(computeRetrievability(createSchedule(t0), t0), 0);
 });

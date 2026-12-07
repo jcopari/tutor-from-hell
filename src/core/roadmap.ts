@@ -1,4 +1,4 @@
-import { isDue, type FsrsSchedule } from "./fsrs.ts";
+import { computeRetrievability, isDue, type FsrsSchedule } from "./fsrs.ts";
 import { computeDownstreamDependents, topologicalSortTopics } from "./graph.ts";
 import type {
 	BottleneckReport,
@@ -31,6 +31,7 @@ export function summarizeFsrsSchedule(
 		lapses: schedule.lapses,
 		stability: schedule.stability,
 		difficulty: schedule.difficulty,
+		retrievability: Number(computeRetrievability(schedule, nowMs).toFixed(3)),
 	};
 }
 

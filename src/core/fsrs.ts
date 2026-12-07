@@ -332,6 +332,46 @@ export function formatInterval(schedule: FsrsSchedule, now: number = Date.now())
 	return `${mins}m`;
 }
 
+export function forgettingCurve(elapsedDays: number, stability: number): number {
+	if (!Number.isFinite(stability) || stability <= 0) return 0;
+	if (!Number.isFinite(elapsedDays) || elapsedDays <= 0) return 1;
+	return clamp(round8(Math.pow(1 + (FACTOR * elapsedDays) / stability, DECAY)), 0, 1);
+}
+
+export function computeRetrievability(
+	schedule: FsrsSchedule,
+	now: number = Date.now(),
+): number {
+	if (schedule.state === 0 || schedule.last_review === null || schedule.stability <= 0) {
+		return 0;
+	}
+	const elapsedDays = Math.max(0, (now - schedule.last_review) / DAY);
+	return forgettingCurve(elapsedDays, schedule.stability);
+}
+
+/**
+ * Cap FSRS rating by objective AI rubric evidence so overconfident self-ratings
+ * cannot postpone reviews when the learner actually missed the concept.
+ */
+export function effectiveFsrsRating(
+	attempt: Pick<Attempt, "self_rating" | "ai_outcome" | "ai_score">,
+): SelfRating {
+	let cap: SelfRating = 4;
+	if (attempt.ai_outcome === "fail") {
+		cap = 1;
+	} else if (attempt.ai_outcome === "partial") {
+		cap = 2;
+	} else if (
+		attempt.ai_outcome === null &&
+		attempt.ai_score !== null &&
+		Number.isFinite(attempt.ai_score)
+	) {
+		if (attempt.ai_score < 0.4) cap = 1;
+		else if (attempt.ai_score < 0.75) cap = 2;
+	}
+	return Math.min(attempt.self_rating, cap) as SelfRating;
+}
+
 /**
  * Derive current FSRS-6 state deterministically from an append-only list of Attempts.
  */
@@ -348,7 +388,7 @@ export function replayScheduleFromAttempts(
 	for (const att of sorted) {
 		const ts = Date.parse(att.timestamp);
 		if (!Number.isFinite(ts)) continue;
-		schedule = rate(schedule, att.self_rating, ts, settings);
+		schedule = rate(schedule, effectiveFsrsRating(att), ts, settings);
 	}
 	return schedule;
 }
